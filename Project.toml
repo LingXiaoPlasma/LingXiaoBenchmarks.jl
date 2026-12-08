@@ -1,0 +1,29 @@
+name = "LingXiaoBenchmarks"
+uuid = "8799771e-be6a-401b-ba39-c1cc480a8b8b"
+version = "0.1.0"
+authors = ["Hongyang Zhou <hyzhou@umich.edu>"]
+
+[deps]
+Dates = "ade2ca70-3891-5945-98fb-dc099432e06a"
+LingXiaoBase = "3b7e07d8-8b1b-46b8-9a97-da9cf6c28375"
+LingXiaoTest = "f7ba2add-ffdd-4721-8c66-500d843b2f9f"
+Printf = "de0858da-6303-5e67-8744-51eddeeeb8d7"
+TOML = "fa267f1f-6049-4f14-aa54-33bafae1ed76"
+
+[weakdeps]
+CairoMakie = "13f3f980-e62b-5c42-98c6-ff1f3baf88f0"
+
+[extensions]
+LingXiaoBenchmarksMakieExt = "CairoMakie"
+
+[compat]
+CairoMakie = "0.12, 0.13, 0.14, 0.15"
+LingXiaoBase = "0.1"
+LingXiaoTest = "0.1"
+julia = "1.11"
+
+[extras]
+Test = "8dfed614-e22c-5e08-85e1-65c5234f0b40"
+
+[targets]
+test = ["Test"]
