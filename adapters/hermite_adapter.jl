@@ -192,7 +192,7 @@ end
 
 function _run_hermite_wave_1d(spec::Union{CircularAlfvenSpec, WhistlerWaveSpec}, model::String, tier::Symbol)
     t_wall0 = time()
-    sc = solver_scales(:hermite_koshkarov; mi_me = spec.mi_me, va_over_c = spec.va_over_c)
+    sc = solver_scales(:hermite; mi_me = spec.mi_me, va_over_c = spec.va_over_c)
     Nx = spec.profile === :smoke ? 16 : 32
     Nv = spec.profile === :smoke ? (4, 4, 4) : (6, 6, 6)
     P = 3
@@ -285,7 +285,7 @@ end
 
 function _run_hermite_iaw_1d(spec::IawLandauSpec, model::String, tier::Symbol)
     t_wall0 = time()
-    sc = solver_scales(:hermite_koshkarov; mi_me = spec.mi_me, va_over_c = spec.va_over_c)
+    sc = solver_scales(:hermite; mi_me = spec.mi_me, va_over_c = spec.va_over_c)
     Nx = spec.profile === :smoke ? 12 : 16
     Nvx = spec.profile === :smoke ? 24 : 32
     P = 3
@@ -295,7 +295,7 @@ function _run_hermite_iaw_1d(spec::IawLandauSpec, model::String, tier::Symbol)
     vTi = thermal_speed_code(sc, spec.beta_i; species = :ion)
     vTe = thermal_speed_code(sc, spec.Te_over_Ti * spec.beta_i; species = :electron)
 
-    coll = KoshkarovCubicCollisions(0.5)
+    coll = CubicCollisions(0.5)
     sp_e = HermiteSpecies(:e; q = -1.0, m = sc.m_e, Nv = (Nvx, 0, 0), alpha = (sqrt(2.0) * vTe, 1.0, 1.0), collisions = coll, FT = Float64)
     sp_i = HermiteSpecies(:i; q = 1.0, m = sc.m_i, Nv = (Nvx, 0, 0), alpha = (sqrt(2.0) * vTi, 1.0, 1.0), collisions = coll, FT = Float64)
 
@@ -414,7 +414,7 @@ end
 
 function _run_hermite_pcai_1d(spec::PcaiSpec, model::String, tier::Symbol)
     t_wall0 = time()
-    sc = solver_scales(:hermite_koshkarov; mi_me = spec.mi_me, va_over_c = spec.va_over_c)
+    sc = solver_scales(:hermite; mi_me = spec.mi_me, va_over_c = spec.va_over_c)
     Nx = spec.profile === :smoke ? 8 : 16
     Nv = spec.profile === :smoke ? (5, 5, 5) : (7, 7, 7)
     P = 3
@@ -427,7 +427,7 @@ function _run_hermite_pcai_1d(spec::PcaiSpec, model::String, tier::Symbol)
 
     αi = (sqrt(2.0) * vTi_par, sqrt(2.0) * vTi_perp, sqrt(2.0) * vTi_perp)
     αe = (sqrt(2.0) * vTe, sqrt(2.0) * vTe, sqrt(2.0) * vTe)
-    coll = KoshkarovCubicCollisions(0.5)
+    coll = CubicCollisions(0.5)
 
     sp_e = HermiteSpecies(:e; q = -1.0, m = sc.m_e, Nv = Nv, alpha = αe, collisions = coll, FT = Float64)
     sp_i = HermiteSpecies(:i; q = 1.0, m = sc.m_i, Nv = Nv, alpha = αi, collisions = coll, FT = Float64)
@@ -501,7 +501,7 @@ end
 
 function _run_hermite_gem_2d(spec::GemReconnectionSpec, model::String, tier::Symbol)
     t_wall0 = time()
-    sc = solver_scales(:hermite_koshkarov; mi_me = spec.mi_me, va_over_c = spec.va_over_c)
+    sc = solver_scales(:hermite; mi_me = spec.mi_me, va_over_c = spec.va_over_c)
     Nx = spec.profile === :smoke ? 24 : 48
     Ny = spec.profile === :smoke ? 16 : 32
     Nv = spec.profile === :smoke ? (4, 4, 4) : (5, 5, 5)
@@ -514,7 +514,7 @@ function _run_hermite_gem_2d(spec::GemReconnectionSpec, model::String, tier::Sym
     vTe = sc.U * sqrt(eq_c.Te * spec.mi_me)
     αi = ntuple(_ -> sqrt(2.0) * vTi, Val(3))
     αe = ntuple(_ -> sqrt(2.0) * vTe, Val(3))
-    coll = KoshkarovCubicCollisions(0.5)
+    coll = CubicCollisions(0.5)
 
     sp_e = HermiteSpecies(:e; q = -1.0, m = sc.m_e, Nv = Nv, alpha = αe, collisions = coll, FT = Float64)
     sp_i = HermiteSpecies(:i; q = 1.0, m = sc.m_i, Nv = Nv, alpha = αi, collisions = coll, FT = Float64)
@@ -630,7 +630,7 @@ end
 function _run_hermite_magnetosphere_2d(spec::ScaledMagnetosphere2DSpec, model::String, tier::Symbol)
     t_wall0 = time()
     va_over_c = 0.06
-    sc = solver_scales(:hermite_koshkarov; mi_me = spec.mi_me, va_over_c = va_over_c)
+    sc = solver_scales(:hermite; mi_me = spec.mi_me, va_over_c = va_over_c)
     dx_di = spec.profile === :smoke ? 2.5 : 1.0
     P_order = 2
     H_order_e = spec.profile === :smoke ? 4 : 4
@@ -762,7 +762,7 @@ end
 
 function _run_hermite_orszag_tang_2d(spec::OrszagTang2DSpec, model::String, tier::Symbol)
     t_wall0 = time()
-    sc = solver_scales(:hermite_koshkarov; mi_me = spec.mi_me, va_over_c = spec.va_over_c)
+    sc = solver_scales(:hermite; mi_me = spec.mi_me, va_over_c = spec.va_over_c)
     Nx = spec.profile === :smoke ? 12 : 32
     Ny = Nx
     P = 2
@@ -771,7 +771,7 @@ function _run_hermite_orszag_tang_2d(spec::OrszagTang2DSpec, model::String, tier
     vth_i = thermal_speed_code(sc, spec.beta_i; species = :ion)
     αe = max(sqrt(2.0) * vth_e, 0.20)
     αi = max(sqrt(2.0) * vth_i, 0.04)
-    coll = KoshkarovCubicCollisions(1.0)
+    coll = CubicCollisions(1.0)
     sp_e = HermiteSpecies(:e; q = -1.0, m = sc.m_e, Nv = Nv, alpha = (αe, αe, αe), collisions = coll)
     sp_i = HermiteSpecies(:i; q = 1.0, m = sc.m_i, Nv = Nv, alpha = (αi, αi, αi), collisions = coll)
     L_code = spec.L_di * sc.L
@@ -882,7 +882,7 @@ function _run_hermite_landau_1d(spec::LandauDamping1DSpec, model::String, tier::
     sp_e = HermiteSpecies(
         :e; q = -1.0, m = 1.0,
         Nv = (Nvx, 0, 0), alpha = (sqrt(2.0), 1.0, 1.0),
-        collisions = KoshkarovCubicCollisions(0.5),
+        collisions = CubicCollisions(0.5),
     )
     sim = HermiteSimulation(;
         dim = 1, N_cells = (Nx,), x_bounds = ((0.0, L),),
@@ -951,7 +951,7 @@ function _run_hermite_two_stream_1d(spec::TwoStream1DSpec, model::String, tier::
     sp_e = HermiteSpecies(
         :e; q = -1.0, m = 1.0,
         Nv = (Nvx, 0, 0), alpha = (αx, 1.0, 1.0),
-        collisions = KoshkarovCubicCollisions(1.0),
+        collisions = CubicCollisions(1.0),
     )
     sim = HermiteSimulation(;
         dim = 1, N_cells = (Nx,), x_bounds = ((0.0, L),),
@@ -1023,7 +1023,7 @@ end
 
 function _run_hermite_lunar_wake_2d(spec::LunarWake2DSpec, model::String, tier::Symbol)
     t_wall0 = time()
-    sc = solver_scales(:hermite_koshkarov; mi_me = spec.mi_me, va_over_c = spec.va_over_c)
+    sc = solver_scales(:hermite; mi_me = spec.mi_me, va_over_c = spec.va_over_c)
     nx = spec.profile === :smoke ? 16 : 32
     ny = spec.profile === :smoke ? 12 : 24
     P_order = 2
