@@ -20,7 +20,7 @@ LingXiaoBenchmarksMakieExt = "CairoMakie"
 CairoMakie = "0.12, 0.13, 0.14, 0.15"
 LingXiaoBase = "0.1"
 LingXiaoTest = "0.1"
-julia = "1.11"
+julia = "1.13"
 
 [extras]
 Test = "8dfed614-e22c-5e08-85e1-65c5234f0b40"
