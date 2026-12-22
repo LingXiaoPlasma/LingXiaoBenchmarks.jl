@@ -6,6 +6,10 @@
 using AMReX
 using LingXiaoBase
 using LingXiaoPIC
+try
+    @eval using Krylov
+catch
+end
 using Random
 using TOML
 
@@ -77,6 +81,19 @@ function _pic_1d_avg_x(mat2d::AbstractMatrix{Float64})
             s += mat2d[i, j]
         end
         out[i] = s / ny
+    end
+    return out
+end
+
+function _pic_node_to_cell_2d(mat::AbstractMatrix{<:Real})
+    nx = size(mat, 1) - 1
+    ny = size(mat, 2) - 1
+    out = Matrix{Float64}(undef, nx, ny)
+    @inbounds for j in 1:ny, i in 1:nx
+        out[i, j] = 0.25 * (
+            Float64(mat[i, j]) + Float64(mat[i + 1, j]) +
+                Float64(mat[i, j + 1]) + Float64(mat[i + 1, j + 1])
+        )
     end
     return out
 end
@@ -218,7 +235,7 @@ function _run_pic_wave_1d(spec::Union{CircularAlfvenSpec, WhistlerWaveSpec}, mod
     (xr_c, _), by_2d = extract_level_grid_data(grid, sim.center_B[1]; comp = 2)
     (_, _), bz_2d = extract_level_grid_data(grid, sim.center_B[1]; comp = 3)
     (_, _), rho_2d = extract_level_grid_data(grid, sim.node_plasma[1][1]; comp = iRho_)
-    ni_v = _pic_1d_avg_x(Float64.(rho_2d))[1:nx] ./ (sc.n * sc.m_i)
+    ni_v = _pic_1d_avg_x(_pic_node_to_cell_2d(rho_2d)) ./ (sc.n * sc.m_i)
     by_v = _pic_1d_avg_x(Float64.(by_2d)) ./ sc.B
     bz_v = _pic_1d_avg_x(Float64.(bz_2d)) ./ sc.B
     wall_s = time() - t_wall0
@@ -351,7 +368,7 @@ function _run_pic_iaw_1d(spec::IawLandauSpec, model::String, tier::Symbol)
     end
 
     (xr_n, _), rho_2d = extract_level_grid_data(grid, sim.node_plasma[1][1]; comp = iRho_)
-    ni_v = _pic_1d_avg_x(Float64.(rho_2d))[1:nx] ./ (sc.n * sc.m_i)
+    ni_v = _pic_1d_avg_x(_pic_node_to_cell_2d(rho_2d)) ./ (sc.n * sc.m_i)
     wall_s = time() - t_wall0
     return BenchmarkResult(;
         case_id = :iaw_landau_1d,
@@ -483,7 +500,7 @@ function _run_pic_pcai_1d(spec::PcaiSpec, model::String, tier::Symbol)
     end
 
     (xr_n, _), rho_2d = extract_level_grid_data(grid, sim.node_plasma[1][1]; comp = iRho_)
-    ni_v = _pic_1d_avg_x(Float64.(rho_2d))[1:nx] ./ (sc.n * sc.m_i)
+    ni_v = _pic_1d_avg_x(_pic_node_to_cell_2d(rho_2d)) ./ (sc.n * sc.m_i)
     wall_s = time() - t_wall0
     return BenchmarkResult(;
         case_id = :pcai_1d,
@@ -757,7 +774,7 @@ function _run_pic_gem_2d(spec::GemReconnectionSpec, model::String, tier::Symbol)
     (_, _), by_2d = extract_level_grid_data(grid, sim.center_B[1]; comp = 2)
     (_, _), bz_2d = extract_level_grid_data(grid, sim.center_B[1]; comp = 3)
     (_, _), rho_2d = extract_level_grid_data(grid, sim.node_plasma[1][1]; comp = iRho_)
-    ni = Float64.(rho_2d[1:nx, 1:ny]) ./ (sc.n * sc.m_i)
+    ni = _pic_node_to_cell_2d(rho_2d) ./ (sc.n * sc.m_i)
     wall_s = time() - t_wall0
     return BenchmarkResult(;
         case_id = :gem_reconnection_2d,
@@ -772,6 +789,178 @@ function _run_pic_gem_2d(spec::GemReconnectionSpec, model::String, tier::Symbol)
             "bx" => Float64.(bx_2d) ./ sc.B,
             "by" => Float64.(by_2d) ./ sc.B,
             "bz" => Float64.(bz_2d) ./ sc.B,
+        ),
+        timeseries = Dict("step" => step_arr, "t" => t_arr, "delta_psi" => dpsi_arr, "E_R" => er_arr, "total_energy" => etot_arr),
+        metrics = Dict("wall_s" => wall_s, "t_final_wci" => sim.time / sc.T),
+    )
+end
+
+function _run_pic_forcefree_2d(spec::ForceFreeReconnectionSpec, model::String, tier::Symbol)
+    t_wall0 = time()
+    sc = solver_scales(:pic_gaussian; mi_me = spec.mi_me, va_over_c = spec.va_over_c)
+    nx = spec.profile === :smoke ? 48 : 96
+    ny = spec.profile === :smoke ? 24 : 48
+    dx = spec.Lx_di / nx
+    is_impl = (model == "implicit")
+
+    grid = PICGrid(
+        GridConfig(
+            n_cells = (nx, ny, 1),
+            prob_lo = (-0.5 * spec.Lx_di, -0.5 * spec.Ly_di, -0.5 * dx),
+            prob_hi = (0.5 * spec.Lx_di, 0.5 * spec.Ly_di, 0.5 * dx),
+            is_periodic = (true, false, true),
+        ),
+    )
+    fbc = FieldBCConfig(
+        lo = (BC_PERIODIC, BC_CONDUCTING, BC_PERIODIC),
+        hi = (BC_PERIODIC, BC_CONDUCTING, BC_PERIODIC),
+    )
+    pbc = ParticleBCConfig(
+        lo = (PBC_PERIODIC, PBC_REFLECT, PBC_PERIODIC),
+        hi = (PBC_PERIODIC, PBC_REFLECT, PBC_PERIODIC),
+    )
+    eq_c = force_free_equilibrium(0.0, 0.0, spec)
+    vthi = sqrt(eq_c.Ti * sc.P / (sc.n * sc.m_i))
+    vthe = sqrt(eq_c.Te * sc.P / (sc.n * sc.m_e))
+    ppc = spec.profile === :smoke ? (4, 4, 1) : (10, 10, 1)
+    sp_i = SpeciesConfig(
+        name = "H+", charge = 1.0, mass = sc.m_i, ppc = ppc,
+        density = sc.n * sc.m_i, u_th = (vthi, vthi, vthi), quiet_start = !is_impl,
+    )
+    species = if is_impl
+        sp_e = SpeciesConfig(
+            name = "e-", charge = -1.0, mass = sc.m_e, ppc = ppc,
+            density = sc.n * sc.m_e, u_th = (vthe, vthe, vthe), quiet_start = false,
+        )
+        [sp_i, sp_e]
+    else
+        [sp_i]
+    end
+
+    sim = if is_impl
+        icfg = ImplicitSolverConfig(
+            theta = 0.5, tol = 1.0e-6, max_iter = 200,
+            smooth_E = false,
+            correct_divE = true,
+            divE_method = :center_mm,
+            divE_rho_theta = 0.51,
+            n_divE_iter = spec.profile === :smoke ? 3 : 5,
+            divE_tol = 1.0e-2,
+        )
+        ImplicitPICSimulation(grid, species; solver_cfg = icfg, field_bc = fbc, part_bc = pbc, units = NormalizedUnits())
+    else
+        Te_code = eq_c.Te * sc.P / sc.n
+        hcfg = HybridSolverConfig(
+            use_rk4 = true, n_subcycle = 8, auto_subcycle = true,
+            use_predictor_corrector = true, use_hall = true,
+            eta_resistivity = 0.0, eta_hyper = 0.0,
+            electron_temperature = Te_code, electron_density0 = sc.n,
+            electron_gamma = spec.electron_gamma, rho_min_ohm = 0.05 * sc.n,
+            smooth_moments = true, n_smooth_moments = 2,
+            use_upwind = true, upwind_limiter_theta = 1.5, upwind_whistler_coef = 0.0,
+        )
+        HybridSimulation(grid, species; solver_cfg = hcfg, field_bc = fbc, part_bc = pbc, units = NormalizedUnits())
+    end
+
+    init_particles_maxwellian!(
+        sim.species[1], grid;
+        density_fn = (x, y, z) -> spec.n0 * sc.n * sc.m_i,
+        u_bulk_fn = (x, y, z) -> (0.0, 0.0, 0.0),
+        rng = MersenneTwister(601),
+        random_pos = is_impl,
+    )
+    if is_impl
+        init_particles_maxwellian!(
+            sim.species[2], grid;
+            density_fn = (x, y, z) -> spec.n0 * sc.n * sc.m_e,
+            u_bulk_fn = (x, y, z) -> begin
+                eq = force_free_equilibrium(x, y, spec)
+                (-sc.U * eq.Jx / eq.n, 0.0, -sc.U * eq.Jz / eq.n)
+            end,
+            rng = MersenneTwister(602),
+            random_pos = true,
+        )
+        init_implicit_fields!(
+            sim;
+            B_fn = (x, y, z) -> begin
+                eq = force_free_equilibrium(x, y, spec)
+                (eq.Bx * sc.B, eq.By * sc.B, eq.Bz * sc.B)
+            end,
+        )
+    else
+        init_hybrid_fields!(
+            sim;
+            B_fn = (x, y, z) -> begin
+                eq = force_free_equilibrium(x, y, spec)
+                (eq.Bx * sc.B, eq.By * sc.B, eq.Bz * sc.B)
+            end,
+        )
+    end
+
+    dt_wci = 0.025
+    dt_code = dt_wci * sc.T
+    nsteps = max(4, ceil(Int, (spec.t_end_wci * sc.T) / dt_code))
+    n_samples = spec.profile === :smoke ? 25 : 60
+    diag_every = max(1, fld(nsteps, n_samples))
+    t_arr = Float64[]
+    step_arr = Float64[]
+    dpsi_arr = Float64[]
+    etot_arr = Float64[]
+    psi0_ref = Ref(NaN)
+
+    function _rec!(istep::Int)
+        (xr_c, yr_c), bx_2d = extract_level_grid_data(grid, sim.center_B[1]; comp = 1)
+        psi = _pic_gem_flux(Float64.(bx_2d) ./ sc.B, collect(yr_c))
+        isnan(psi0_ref[]) && (psi0_ref[] = psi)
+        eb = calc_B_energy(grid, sim.center_B)
+        ep = sim.total_plasma_energy
+        ee = is_impl ? calc_E_energy(grid, sim.node_E) : 0.0
+        push!(t_arr, sim.time / sc.T)
+        push!(step_arr, Float64(istep))
+        push!(dpsi_arr, abs(psi - psi0_ref[]))
+        push!(etot_arr, (eb + ep + ee) / sc.P)
+    end
+
+    _rec!(0)
+    for st in 1:nsteps
+        if is_impl
+            step_implicit_pic!(sim, dt_code)
+        else
+            step_hybrid!(sim, dt_code)
+        end
+        if st % diag_every == 0 || st == nsteps
+            _rec!(st)
+        end
+    end
+
+    er_arr = zeros(Float64, length(t_arr))
+    for i in 2:length(t_arr)
+        er_arr[i] = (dpsi_arr[i] - dpsi_arr[i - 1]) / max(t_arr[i] - t_arr[i - 1], 1.0e-12)
+    end
+    _refresh_pic_moments!(sim)
+    (xr_c, yr_c), bx_2d = extract_level_grid_data(grid, sim.center_B[1]; comp = 1)
+    (_, _), by_2d = extract_level_grid_data(grid, sim.center_B[1]; comp = 2)
+    (_, _), bz_2d = extract_level_grid_data(grid, sim.center_B[1]; comp = 3)
+    (_, _), ez_n = extract_level_grid_data(grid, sim.node_E[1]; comp = 3)
+    ez_c = _pic_node_to_cell_2d(ez_n)
+    (_, _), rho_2d = extract_level_grid_data(grid, sim.node_plasma[1][1]; comp = iRho_)
+    rho_c = _pic_node_to_cell_2d(rho_2d)
+    ni = rho_c ./ (sc.n * sc.m_i)
+    wall_s = time() - t_wall0
+    return BenchmarkResult(;
+        case_id = :forcefree_reconnection_2d,
+        profile = spec.profile,
+        solver = "LingXiaoPIC.jl",
+        model = model,
+        tier = tier,
+        params = Dict{String, Any}("nx" => nx, "ny" => ny, "dx_di" => dx, "n_steps" => nsteps, "t_final_wci" => sim.time / sc.T, "wall_s" => wall_s),
+        coords = Dict("x" => collect(Float64, xr_c), "y" => collect(Float64, yr_c)),
+        fields = Dict{String, Array{Float64}}(
+            "ni" => ni,
+            "bx" => Float64.(bx_2d) ./ sc.B,
+            "by" => Float64.(by_2d) ./ sc.B,
+            "bz" => Float64.(bz_2d) ./ sc.B,
+            "ez" => Float64.(ez_c) ./ sc.E,
         ),
         timeseries = Dict("step" => step_arr, "t" => t_arr, "delta_psi" => dpsi_arr, "E_R" => er_arr, "total_energy" => etot_arr),
         metrics = Dict("wall_s" => wall_s, "t_final_wci" => sim.time / sc.T),
@@ -1122,17 +1311,17 @@ function _run_pic_orszag_tang_2d(spec::OrszagTang2DSpec, model::String, tier::Sy
     (_, _), ex_2d = extract_level_grid_data(grid, sim.node_E[1]; comp = 1)
     (_, _), ey_2d = extract_level_grid_data(grid, sim.node_E[1]; comp = 2)
     (_, _), ez_2d = extract_level_grid_data(grid, sim.node_E[1]; comp = 3)
-    ni = Float64.(rho_2d[1:nx, 1:ny]) ./ (sc.n * sc.m_i)
+    ni = _pic_node_to_cell_2d(rho_2d) ./ (sc.n * sc.m_i)
+    ex_c = _pic_node_to_cell_2d(ex_2d) ./ sc.E
+    ey_c = _pic_node_to_cell_2d(ey_2d) ./ sc.E
+    ez_c = _pic_node_to_cell_2d(ez_2d) ./ sc.E
     bx = Float64.(bx_2d) ./ sc.B
     by = Float64.(by_2d) ./ sc.B
     bz = Float64.(bz_2d) ./ sc.B
     epar = zeros(Float64, nx, ny)
     @inbounds for j in 1:ny, i in 1:nx
         bm = sqrt(bx[i, j]^2 + by[i, j]^2 + bz[i, j]^2)
-        exv = Float64(ex_2d[i, j]) / sc.E
-        eyv = Float64(ey_2d[i, j]) / sc.E
-        ezv = Float64(ez_2d[i, j]) / sc.E
-        epar[i, j] = bm > 1.0e-12 ? (exv * bx[i, j] + eyv * by[i, j] + ezv * bz[i, j]) / bm : 0.0
+        epar[i, j] = bm > 1.0e-12 ? (ex_c[i, j] * bx[i, j] + ey_c[i, j] * by[i, j] + ez_c[i, j] * bz[i, j]) / bm : 0.0
     end
     wall_s = time() - t_wall0
     return BenchmarkResult(;
@@ -1577,6 +1766,8 @@ function _run_one_pic(cfg_item::AbstractDict)
         _run_pic_brio_wu_1d(spec, model, tier)
     elseif spec isa GemReconnectionSpec
         _run_pic_gem_2d(spec, model, tier)
+    elseif spec isa ForceFreeReconnectionSpec
+        _run_pic_forcefree_2d(spec, model, tier)
     elseif spec isa ScaledMagnetosphere2DSpec
         _run_pic_magnetosphere_2d(spec, model, tier)
     elseif spec isa OrszagTang2DSpec

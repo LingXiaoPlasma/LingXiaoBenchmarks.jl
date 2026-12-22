@@ -290,6 +290,128 @@ function _run_lbm_gem_2d(spec::GemReconnectionSpec, model::String, tier::Symbol)
     )
 end
 
+function _lbm_midplane_psi(bx::Matrix{Float64}, yr::Vector{Float64})
+    dy = yr[2] - yr[1]
+    j_mid = argmin(abs.(yr))
+    nx = size(bx, 1)
+    psi_mid = zeros(Float64, nx)
+    @inbounds for i in 1:nx
+        s = 0.0
+        for j in 1:j_mid
+            s += bx[i, j] * dy
+        end
+        psi_mid[i] = s
+    end
+    return maximum(psi_mid) - minimum(psi_mid)
+end
+
+function _run_lbm_forcefree_2d(spec::ForceFreeReconnectionSpec, model::String, tier::Symbol)
+    t_wall0 = time()
+    use_hall = (model == "vectorial_hall")
+    nx = spec.profile === :smoke ? 64 : 128
+    ny = spec.profile === :smoke ? 32 : 64
+    dx = spec.Lx_di / nx
+    u_scale = use_hall ? 0.02 : 0.05
+    tau_g_val = use_hall ? (spec.profile === :smoke ? 0.502 : 0.501) : 0.503
+    tau_v_val = use_hall ? (spec.profile === :smoke ? 0.502 : 0.5005) : 0.503
+    c_hyper_B_val = use_hall ? (spec.profile === :smoke ? 0.008 : 0.015) : 0.0
+    sc = solver_scales(:lbm; u_scale = u_scale)
+    dt_wci = u_scale * dx
+    hall_di_lat = use_hall ? (1.0 / dx) : 0.0
+
+    w_y = ConductingWallBoundary((0.0, 0.0, 0.0); Bn_wall = 0.0)
+    bcs = DomainBoundaries(2; faces = (PeriodicBoundary(), PeriodicBoundary(), w_y, w_y))
+    sim = Simulation(
+        CPU();
+        dim = 2,
+        n_comp = 3,
+        N = (nx, ny),
+        bounds = ((-0.5 * spec.Lx_di, 0.5 * spec.Lx_di), (-0.5 * spec.Ly_di, 0.5 * spec.Ly_di)),
+        bcs = bcs,
+        mhd = true,
+        tau_g = tau_g_val,
+        tau_v = tau_v_val,
+        mu_visc = 0.0,
+        hall_di = hall_di_lat,
+        compressible = true,
+        compressible_scheme = :vectorial,
+        gamma = spec.gamma,
+        glm = true,
+        shock_sensor = false,
+        c_hyper_B = c_hyper_B_val,
+    )
+
+    init_fields!(
+        sim;
+        rho = x -> force_free_equilibrium(x[1], x[2], spec).n,
+        u = (0.0, 0.0, 0.0),
+        p = x -> begin
+            eq = force_free_equilibrium(x[1], x[2], spec)
+            (eq.pi + eq.pe) * sc.P
+        end,
+        B = x -> begin
+            eq = force_free_equilibrium(x[1], x[2], spec)
+            (eq.Bx * sc.B, eq.By * sc.B, eq.Bz * sc.B)
+        end,
+    )
+
+    ir = interior_ranges(sim.grid)
+    xr = Float64[cell_coord(sim.grid, 1, ix - sim.grid.halo) for ix in ir[1]]
+    yr = Float64[cell_coord(sim.grid, 2, iy - sim.grid.halo) for iy in ir[2]]
+
+    n_samples = spec.profile === :smoke ? 25 : 60
+    n_total_steps = max(4, ceil(Int, spec.t_end_wci / dt_wci))
+    diag_every = max(1, fld(n_total_steps, n_samples))
+    t_arr = Float64[]
+    step_arr = Float64[]
+    dpsi_arr = Float64[]
+    etot_arr = Float64[]
+    psi0_ref = Ref(NaN)
+
+    function _rec!(istep::Int)
+        B_h = Array(sim.state.fields.B)
+        bx_loc = Float64.(B_h[ir[1], ir[2], 1]) ./ sc.B
+        psi = _lbm_midplane_psi(bx_loc, yr)
+        isnan(psi0_ref[]) && (psi0_ref[] = psi)
+        push!(t_arr, istep * dt_wci)
+        push!(step_arr, Float64(istep))
+        push!(dpsi_arr, abs(psi - psi0_ref[]))
+        push!(etot_arr, Float64(compute_total_energy(sim)) / sc.P)
+    end
+
+    _rec!(0)
+    cur_step = 0
+    while cur_step < n_total_steps
+        chunk = min(diag_every, n_total_steps - cur_step)
+        run_simulation!(sim; nsteps = chunk)
+        cur_step += chunk
+        _rec!(cur_step)
+    end
+
+    er_arr = zeros(Float64, length(t_arr))
+    for i in 2:length(t_arr)
+        er_arr[i] = (dpsi_arr[i] - dpsi_arr[i - 1]) / max(t_arr[i] - t_arr[i - 1], 1.0e-12)
+    end
+    ni = Float64.(Array(sim.state.fields.rho)[ir[1], ir[2]])
+    B_h = Array(sim.state.fields.B)
+    bx = Float64.(B_h[ir[1], ir[2], 1]) ./ sc.B
+    by = Float64.(B_h[ir[1], ir[2], 2]) ./ sc.B
+    bz = Float64.(B_h[ir[1], ir[2], 3]) ./ sc.B
+    wall_s = time() - t_wall0
+    return BenchmarkResult(;
+        case_id = :forcefree_reconnection_2d,
+        profile = spec.profile,
+        solver = "LingXiaoLBM.jl",
+        model = model,
+        tier = tier,
+        params = Dict{String, Any}("nx" => nx, "ny" => ny, "dx_di" => dx, "n_steps" => cur_step, "t_final_wci" => cur_step * dt_wci, "wall_s" => wall_s),
+        coords = Dict("x" => xr, "y" => yr),
+        fields = Dict{String, Array{Float64}}("ni" => ni, "bx" => bx, "by" => by, "bz" => bz),
+        timeseries = Dict("step" => step_arr, "t" => t_arr, "delta_psi" => dpsi_arr, "E_R" => er_arr, "total_energy" => etot_arr),
+        metrics = Dict("wall_s" => wall_s, "t_final_wci" => cur_step * dt_wci),
+    )
+end
+
 function _run_lbm_magnetosphere_2d(spec::ScaledMagnetosphere2DSpec, model::String, tier::Symbol)
     t_wall0 = time()
     dx = spec.profile === :smoke ? 2.0 : 0.8
@@ -581,6 +703,8 @@ function _run_one_lbm(cfg_item::AbstractDict)
         _run_lbm_brio_wu_1d(spec, model, tier)
     elseif spec isa GemReconnectionSpec
         _run_lbm_gem_2d(spec, model, tier)
+    elseif spec isa ForceFreeReconnectionSpec
+        _run_lbm_forcefree_2d(spec, model, tier)
     elseif spec isa ScaledMagnetosphere2DSpec
         _run_lbm_magnetosphere_2d(spec, model, tier)
     elseif spec isa OrszagTang2DSpec

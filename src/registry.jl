@@ -110,6 +110,9 @@ const BENCHMARK_REGISTRY = BenchmarkEntry[
     # 6. 2D3V GEM Magnetic Reconnection
     (_entry(:gem_reconnection_2d, s, m, t, g) for (s, m, t, g) in _WAVE_MODELS)...,
 
+    # 6b. 2D3V Force-Free Current-Sheet Magnetic Reconnection (Le et al. 2016 / FLEKS)
+    (_entry(:forcefree_reconnection_2d, s, m, t, g) for (s, m, t, g) in _WAVE_MODELS)...,
+
     # 7. 2D3V Scaled Global Magnetosphere
     _entry(:magnetosphere_2d, :fluid, "mhd_ideal", :IdealMHDTier, :ideal_mhd),
     _entry(:magnetosphere_2d, :fluid, "mhd_hall_pe", :HallMHDTier, :hall_mhd),
@@ -219,6 +222,7 @@ const PHASE2_CASES = (
     :landau_damping_1d,
     :two_stream_1d,
     :lunar_wake_2d,
+    :forcefree_reconnection_2d,
 )
 
 const COUPLING_CASES = (

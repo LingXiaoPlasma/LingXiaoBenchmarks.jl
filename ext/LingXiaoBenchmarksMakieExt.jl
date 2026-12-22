@@ -118,6 +118,105 @@ function _plot_case_comparison(
         save(p, fig)
         push!(written, p)
 
+    elseif case_id === :forcefree_reconnection_2d
+        fig = Figure(; size = (1060, 440))
+        ax1 = Axis(fig[1, 1]; xlabel = "t (Ω_ci⁻¹)", ylabel = "Δψ / (B₀ d_i)", title = "Force-Free Reconnected Flux")
+        ax2 = Axis(fig[1, 2]; xlabel = "t (Ω_ci⁻¹)", ylabel = "E_R / (v_A B₀)", title = "Force-Free Reconnection Rate")
+        for (idx, r) in enumerate(results)
+            col = _PALETTE[mod1(idx, length(_PALETTE))]
+            lbl = _solver_label(r)
+            t = get(r.timeseries, "t", Float64[])
+            dpsi = get(r.timeseries, "delta_psi", Float64[])
+            er = get(r.timeseries, "E_R", Float64[])
+            length(t) == length(dpsi) && !isempty(t) && lines!(ax1, t, dpsi; color = col, label = lbl)
+            length(t) == length(er) && !isempty(t) && lines!(ax2, t, er; color = col, label = lbl)
+        end
+        Legend(fig[1, 3], ax1; framevisible = false)
+        p1 = joinpath(out_dir, "forcefree_reconnection_2d_comparison.png")
+        save(p1, fig)
+        push!(written, p1)
+
+        with_fields = [r for r in results if haskey(r.fields, "bx") && haskey(r.fields, "by") && haskey(r.fields, "bz") && haskey(r.coords, "x") && haskey(r.coords, "y")]
+        if !isempty(with_fields)
+            ncols = min(4, length(with_fields))
+            nrows = cld(length(with_fields), ncols)
+            fig_jz = Figure(; size = (340 * ncols + 90, 220 * nrows + 45))
+            fig_bz = Figure(; size = (340 * ncols + 90, 220 * nrows + 45))
+            Label(
+                fig_jz[0, 1:ncols],
+                "Force-Free Reconnection: Out-of-Plane Current J_z & Flux Contours ψ";
+                fontsize = 15, font = :bold,
+            )
+            Label(
+                fig_bz[0, 1:ncols],
+                "Force-Free Reconnection: Out-of-Plane Perturbation δB_z = B_z − B_z0(y) & Flux Contours ψ";
+                fontsize = 15, font = :bold,
+            )
+            hm_jz_ref = nothing
+            hm_bz_ref = nothing
+            for (k, r) in enumerate(with_fields)
+                row = cld(k, ncols)
+                col_i = mod1(k, ncols)
+                xr = r.coords["x"]
+                yr = r.coords["y"]
+                bx = r.fields["bx"]
+                by = r.fields["by"]
+                bz = r.fields["bz"]
+                nx, ny = size(bx)
+                dx = abs(xr[2] - xr[1])
+                dy = abs(yr[2] - yr[1])
+                jz = zeros(Float64, nx, ny)
+                psi = zeros(Float64, nx, ny)
+                iy0 = argmin(abs.(yr))
+                for i in 2:nx
+                    psi[i, iy0] = psi[i - 1, iy0] - 0.5 * (by[i - 1, iy0] + by[i, iy0]) * dx
+                end
+                for i in 1:nx
+                    for j in (iy0 + 1):ny
+                        psi[i, j] = psi[i, j - 1] + 0.5 * (bx[i, j - 1] + bx[i, j]) * dy
+                    end
+                    for j in (iy0 - 1):-1:1
+                        psi[i, j] = psi[i, j + 1] - 0.5 * (bx[i, j + 1] + bx[i, j]) * dy
+                    end
+                end
+                for j in 1:ny, i in 1:nx
+                    ip = i == nx ? 1 : i + 1
+                    im = i == 1 ? nx : i - 1
+                    dby_dx = (by[ip, j] - by[im, j]) / (2.0 * dx)
+                    dbx_dy = j == 1 ? (bx[i, 2] - bx[i, 1]) / dy :
+                        (j == ny ? (bx[i, ny] - bx[i, ny - 1]) / dy : (bx[i, j + 1] - bx[i, j - 1]) / (2.0 * dy))
+                    jz[i, j] = dby_dx - dbx_dy
+                end
+                dbz = Matrix{Float64}(undef, nx, ny)
+                for j in 1:ny
+                    u = yr[j] / spec.lambda_di
+                    sech = abs(u) > 40.0 ? 0.0 : inv(cosh(u))
+                    bz0 = sqrt(spec.Bg^2 + spec.B0^2 * sech^2)
+                    for i in 1:nx
+                        dbz[i, j] = bz[i, j] - bz0
+                    end
+                end
+                lbl = _solver_label(r)
+                ax_jz = Axis(fig_jz[row, col_i]; title = lbl, xlabel = "x / d_i", ylabel = "y / d_i", aspect = DataAspect())
+                hm_jz = heatmap!(ax_jz, xr, yr, jz; colormap = :RdBu, colorrange = (-2.0, 2.0))
+                contour!(ax_jz, xr, yr, psi; levels = 12, color = (:black, 0.55), linewidth = 0.8)
+                hm_jz_ref === nothing && (hm_jz_ref = hm_jz)
+
+                ax_bz = Axis(fig_bz[row, col_i]; title = lbl, xlabel = "x / d_i", ylabel = "y / d_i", aspect = DataAspect())
+                hm_bz = heatmap!(ax_bz, xr, yr, dbz; colormap = :RdBu, colorrange = (-0.4, 0.4))
+                contour!(ax_bz, xr, yr, psi; levels = 12, color = (:black, 0.55), linewidth = 0.8)
+                hm_bz_ref === nothing && (hm_bz_ref = hm_bz)
+            end
+            hm_jz_ref !== nothing && Colorbar(fig_jz[1:nrows, ncols + 1], hm_jz_ref; label = "J_z  [B₀ / (μ₀ d_i)]", width = 16)
+            hm_bz_ref !== nothing && Colorbar(fig_bz[1:nrows, ncols + 1], hm_bz_ref; label = "δB_z / B₀", width = 16)
+            p2 = joinpath(out_dir, "forcefree_reconnection_2d_fields.png")
+            save(p2, fig_jz)
+            push!(written, p2)
+            p3 = joinpath(out_dir, "forcefree_reconnection_2d_dbz.png")
+            save(p3, fig_bz)
+            push!(written, p3)
+        end
+
     elseif case_id === :magnetosphere_2d
         fig = Figure(; size = (1150, 720))
         ax_ni = Axis(fig[1, 1]; ylabel = "n_i / n_0", title = "Subsolar Density (y ≈ 0)")

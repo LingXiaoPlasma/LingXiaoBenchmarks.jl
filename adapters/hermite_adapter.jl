@@ -105,6 +105,101 @@ function _hermite_cell_avg_1d_density(sim::HermiteSimulation{1}, si::Int)
     return ni
 end
 
+function _hermite_gll_to_uniform_mat(ξ::AbstractVector)
+    P = length(ξ)
+    L = Matrix{Float64}(undef, P, P)
+    for s in 1:P
+        xu = -1.0 + (2.0 * s - 1.0) / P
+        for a in 1:P
+            xa = Float64(ξ[a])
+            num = 1.0
+            den = 1.0
+            for b in 1:P
+                b == a && continue
+                xb = Float64(ξ[b])
+                num *= xu - xb
+                den *= xa - xb
+            end
+            L[s, a] = num / den
+        end
+    end
+    return L
+end
+
+function _hermite_subcell_2d_field(sim::HermiteSimulation{2}, mf::AMReX.JlMultiFab)
+    grid = sim.grid
+    nx, ny = grid.n_cells[1], grid.n_cells[2]
+    P = grid.P
+    L = _hermite_gll_to_uniform_mat(sim.basis_f64.ξ)
+    ix_off = first(grid.dom_bounds[1]) - 1
+    jy_off = first(grid.dom_bounds[2]) - 1
+    mat = zeros(Float64, nx * P, ny * P)
+    AMReX.each_fab(mf) do _, vbx, arr
+        rx, ry, rz = AMReX.bounds(vbx)
+        k = first(rz)
+        @inbounds for j in ry, i in rx
+            ix0 = (i - ix_off - 1) * P
+            jy0 = (j - jy_off - 1) * P
+            for sy in 1:P, sx in 1:P
+                val = 0.0
+                for ay in 1:P
+                    ly = L[sy, ay]
+                    row = 0.0
+                    for ax in 1:P
+                        s = (ay - 1) * P + ax
+                        row += L[sx, ax] * Float64(arr[i, j, k, s])
+                    end
+                    val += ly * row
+                end
+                mat[ix0 + sx, jy0 + sy] = val
+            end
+        end
+    end
+    return mat
+end
+
+function _hermite_subcell_2d_density(sim::HermiteSimulation{2}, si::Int)
+    grid = sim.grid
+    nx, ny = grid.n_cells[1], grid.n_cells[2]
+    P = grid.P
+    nn = P * P
+    L = _hermite_gll_to_uniform_mat(sim.basis_f64.ξ)
+    ix_off = first(grid.dom_bounds[1]) - 1
+    jy_off = first(grid.dom_bounds[2]) - 1
+    st = sim.species_states[si]
+    sp = st.species
+    αvol = Float64(sp.alpha[1] * sp.alpha[2] * sp.alpha[3])
+    nh = st isa SparseSpeciesState ? st.table.n_modes : n_hermite(sp)
+    i000 = st isa SparseSpeciesState ? st.table.idx_000 : 1
+    mat = zeros(Float64, nx * P, ny * P)
+    for patch in st.patches
+        C = patch.C
+        rx, ry = patch.rx, patch.ry
+        pnx, pny = length(rx), length(ry)
+        ix0, jy0 = first(rx) - 1, first(ry) - 1
+        @inbounds for jy in 1:pny, ix in 1:pnx
+            ig0 = (ix0 + ix - ix_off - 1) * P
+            jg0 = (jy0 + jy - jy_off - 1) * P
+            cell_lin = (ix - 1) + pnx * (jy - 1)
+            for sy in 1:P, sx in 1:P
+                val = 0.0
+                for ay in 1:P
+                    ly = L[sy, ay]
+                    row = 0.0
+                    for ax in 1:P
+                        s = (ay - 1) * P + ax
+                        c0 = Float64(C[cell_lin * nn * nh + (s - 1) * nh + i000])
+                        row += L[sx, ax] * c0
+                    end
+                    val += ly * row
+                end
+                mat[ig0 + sx, jg0 + sy] = val * αvol
+            end
+        end
+    end
+    return mat
+end
+
 function _hermite_cell_avg_2d_field(sim::HermiteSimulation{2}, mf::AMReX.JlMultiFab)
     grid = sim.grid
     nx, ny = grid.n_cells[1], grid.n_cells[2]
@@ -622,6 +717,142 @@ function _run_hermite_gem_2d(spec::GemReconnectionSpec, model::String, tier::Sym
         params = Dict{String, Any}("nx" => Nx, "ny" => Ny, "dx_di" => dx_di, "n_steps" => sim.step, "t_final_wci" => sim.t / sc.T, "wall_s" => wall_s),
         coords = Dict("x" => xr_di, "y" => yr_di),
         fields = Dict{String, Array{Float64}}("ni" => ni, "bx" => bx, "by" => by, "bz" => bz),
+        timeseries = Dict("step" => step_arr, "t" => t_arr, "delta_psi" => dpsi_arr, "E_R" => er_arr, "total_energy" => etot_arr),
+        metrics = Dict("wall_s" => wall_s, "t_final_wci" => sim.t / sc.T),
+    )
+end
+
+function _run_hermite_forcefree_2d(spec::ForceFreeReconnectionSpec, model::String, tier::Symbol)
+    t_wall0 = time()
+    sc = solver_scales(:hermite; mi_me = spec.mi_me, va_over_c = spec.va_over_c)
+    Nx = spec.profile === :smoke ? 20 : 32
+    Ny = spec.profile === :smoke ? 10 : 16
+    P = spec.profile === :smoke ? 2 : 3
+    H_ord = 4
+    Lx_code = spec.Lx_di * sc.L
+    Ly_code = spec.Ly_di * sc.L
+
+    vTi = thermal_speed_code(sc, spec.beta_i; species = :ion)
+    vTe = thermal_speed_code(sc, spec.beta_e; species = :electron)
+    αi = ntuple(_ -> sqrt(2.0) * vTi, Val(3))
+    αe = ntuple(_ -> 1.15 * sqrt(2.0) * vTe, Val(3))
+    coll = CubicCollisions(0.05)
+
+    sp_e = HermiteSpecies(:e; q = -1.0, m = sc.m_e, mode_set = TotalDegreeModes(H_ord), alpha = αe, collisions = coll, FT = Float64)
+    sp_i = HermiteSpecies(:i; q = 1.0, m = sc.m_i, mode_set = TotalDegreeModes(H_ord), alpha = αi, collisions = coll, FT = Float64)
+
+    sim = HermiteSimulation(;
+        dim = 2, N_cells = (Nx, Ny),
+        x_bounds = ((-0.5 * Lx_code, 0.5 * Lx_code), (-0.5 * Ly_code, 0.5 * Ly_code)),
+        periodic = (true, false),
+        bc_type = :perfect_conductor,
+        species = [sp_e, sp_i], P = P,
+        max_grid_size = max(8, max(Nx, Ny)),
+        wpe_wce = sc.wpe_wce, stepper = :bs32, maxwell_flux = :central,
+    )
+
+    init_fields!(
+        sim;
+        Bx = (x, y, z) -> force_free_equilibrium(x / sc.L, y / sc.L, spec).Bx,
+        By = (x, y, z) -> force_free_equilibrium(x / sc.L, y / sc.L, spec).By,
+        Bz = (x, y, z) -> force_free_equilibrium(x / sc.L, y / sc.L, spec).Bz,
+    )
+    init_maxwellian!(
+        sim, 1;
+        density = (x, y, z) -> force_free_equilibrium(x / sc.L, y / sc.L, spec).n,
+        Vx = (x, y, z) -> begin
+            eq = force_free_equilibrium(x / sc.L, y / sc.L, spec)
+            -sc.U * (eq.Jx / eq.n)
+        end,
+        Vy = 0.0,
+        Vz = (x, y, z) -> begin
+            eq = force_free_equilibrium(x / sc.L, y / sc.L, spec)
+            -sc.U * (eq.Jz / eq.n)
+        end,
+        vTx = vTe, vTy = vTe, vTz = vTe,
+    )
+    init_maxwellian!(
+        sim, 2;
+        density = (x, y, z) -> force_free_equilibrium(x / sc.L, y / sc.L, spec).n,
+        Vx = 0.0, Vy = 0.0, Vz = 0.0,
+        vTx = vTi, vTy = vTi, vTz = vTi,
+    )
+    compute_moments!(sim.fields, sim.species_states, sim.grid)
+
+    nx_sub = Nx * P
+    ny_sub = Ny * P
+    dy_sub = spec.Ly_di / ny_sub
+    function _hermite_ff_flux()
+        bx = _hermite_subcell_2d_field(sim, sim.fields.Bx)
+        j_mid = ny_sub ÷ 2
+        psi_mid = zeros(Float64, nx_sub)
+        @inbounds for i in 1:nx_sub
+            s = 0.0
+            for j in 1:j_mid
+                s += bx[i, j] * dy_sub
+            end
+            psi_mid[i] = s
+        end
+        return maximum(psi_mid) - minimum(psi_mid)
+    end
+
+    dt_code = min(compute_cfl_dt(sim; cfl = 0.35), 0.1 * sc.T)
+    t_end_code = spec.t_end_wci * sc.T
+    nsteps = max(4, ceil(Int, t_end_code / dt_code))
+    n_samples = spec.profile === :smoke ? 25 : 60
+    diag_every = max(1, fld(nsteps, n_samples))
+    t_arr = Float64[]
+    step_arr = Float64[]
+    dpsi_arr = Float64[]
+    etot_arr = Float64[]
+    psi0_ref = Ref(NaN)
+
+    function _rec!(istep::Int)
+        psi = _hermite_ff_flux()
+        isnan(psi0_ref[]) && (psi0_ref[] = psi)
+        d = compute_diagnostics(sim)
+        push!(t_arr, sim.t / sc.T)
+        push!(step_arr, Float64(istep))
+        push!(dpsi_arr, abs(psi - psi0_ref[]))
+        push!(etot_arr, d.total_energy)
+    end
+
+    _rec!(0)
+    for st in 1:nsteps
+        dt_step = min(dt_code, t_end_code - sim.t)
+        dt_step > 0.0 || break
+        step!(sim; dt = dt_step)
+        if st % diag_every == 0 || st == nsteps
+            _rec!(st)
+        end
+    end
+
+    er_arr = zeros(Float64, length(t_arr))
+    for i in 2:length(t_arr)
+        er_arr[i] = (dpsi_arr[i] - dpsi_arr[i - 1]) / max(t_arr[i] - t_arr[i - 1], 1.0e-12)
+    end
+    dx_sub = spec.Lx_di / nx_sub
+    xr_di = Float64[-0.5 * spec.Lx_di + (i - 0.5) * dx_sub for i in 1:nx_sub]
+    yr_di = Float64[-0.5 * spec.Ly_di + (j - 0.5) * dy_sub for j in 1:ny_sub]
+    ni = _hermite_subcell_2d_density(sim, 2)
+    bx = _hermite_subcell_2d_field(sim, sim.fields.Bx)
+    by = _hermite_subcell_2d_field(sim, sim.fields.By)
+    bz = _hermite_subcell_2d_field(sim, sim.fields.Bz)
+    ez = _hermite_subcell_2d_field(sim, sim.fields.Ez) ./ sc.E
+    wall_s = time() - t_wall0
+    return BenchmarkResult(;
+        case_id = :forcefree_reconnection_2d,
+        profile = spec.profile,
+        solver = "LingXiaoHermite.jl",
+        model = model,
+        tier = tier,
+        params = Dict{String, Any}(
+            "nx" => nx_sub, "ny" => ny_sub, "dx_di" => dx_sub,
+            "n_elem_x" => Nx, "n_elem_y" => Ny, "P" => P,
+            "n_steps" => sim.step, "t_final_wci" => sim.t / sc.T, "wall_s" => wall_s,
+        ),
+        coords = Dict("x" => xr_di, "y" => yr_di),
+        fields = Dict{String, Array{Float64}}("ni" => ni, "bx" => bx, "by" => by, "bz" => bz, "ez" => ez),
         timeseries = Dict("step" => step_arr, "t" => t_arr, "delta_psi" => dpsi_arr, "E_R" => er_arr, "total_energy" => etot_arr),
         metrics = Dict("wall_s" => wall_s, "t_final_wci" => sim.t / sc.T),
     )
@@ -1153,6 +1384,8 @@ function _run_one_hermite(cfg_item::AbstractDict)
         _run_hermite_pcai_1d(spec, model, tier)
     elseif spec isa GemReconnectionSpec
         _run_hermite_gem_2d(spec, model, tier)
+    elseif spec isa ForceFreeReconnectionSpec
+        _run_hermite_forcefree_2d(spec, model, tier)
     elseif spec isa ScaledMagnetosphere2DSpec
         _run_hermite_magnetosphere_2d(spec, model, tier)
     elseif spec isa OrszagTang2DSpec

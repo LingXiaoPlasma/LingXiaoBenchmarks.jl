@@ -703,6 +703,150 @@ function _run_gem_2d(spec::GemReconnectionSpec, model::String, tier::Symbol)
     )
 end
 
+function _run_forcefree_2d(spec::ForceFreeReconnectionSpec, model::String, tier::Symbol)
+    t_wall0 = time()
+    nx = spec.profile === :smoke ? 64 : 128
+    ny = spec.profile === :smoke ? 32 : 64
+    dx = spec.Lx_di / nx
+    Eq, _ = _eq_from_model(model, spec)
+    is_moment = Eq <: AbstractMomentMaxwellEq
+    is_hall = (Eq === MhdHypPeEq)
+    use_wenoz5 = is_moment || is_hall
+    limiter = use_wenoz5 ? LIMITER_WENOZ5 : LIMITER_MC3
+    flux = is_hall ? FLUX_HLLD : FLUX_LINDE
+    gcfg = GridConfig(
+        n_cells = (nx, ny, 1),
+        prob_lo = (-0.5 * spec.Lx_di, -0.5 * spec.Ly_di, -0.5 * dx),
+        prob_hi = (0.5 * spec.Lx_di, 0.5 * spec.Ly_di, 0.5 * dx),
+        is_periodic = (true, false, true),
+        n_ghost = use_wenoz5 ? 3 : 2,
+    )
+    grid = FluidGrid(gcfg)
+    bc_cfg = BCConfig(ylo = BC_REFLECT, yhi = BC_REFLECT)
+    sc = solver_scales(:fluid_twofluid; mi_me = spec.mi_me, va_over_c = spec.va_over_c)
+    he_dec = is_moment ? glm_hyp_e_decay((1.0, -spec.mi_me), (1.0, sc.m_e)) : 0.0
+    scfg = SolverConfig(
+        n_order = 2, flux = flux, limiter = limiter,
+        n_stage = 2, is_half_step = true, cfl = is_moment ? 0.30 : 0.35, use_fofc = true,
+    )
+
+    solver = if Eq === MhdHypEq
+        phys = MhdPhysics(Eq; gamma = spec.gamma, speed_hyp = 4.0)
+        FluidSolver(grid, phys; solver_cfg = scfg, bc_cfg = bc_cfg)
+    elseif Eq === MhdHypPeEq
+        phys = MhdPhysics(Eq; gamma = spec.gamma, speed_hyp = 4.0, use_hall = true, hall_factor = 1.0)
+        FluidSolver(grid, phys; solver_cfg = scfg, bc_cfg = bc_cfg)
+    elseif Eq === FiveMomentEq{2}
+        phys = FiveMomentPhysics(
+            Eq; gamma = spec.gamma, q_over_m = (1.0, -spec.mi_me),
+            c_light = sc.c_code, hyp_decay = 0.2, hyp_e_decay = he_dec, beta_point_impl = 0.5,
+        )
+        FluidSolver(grid, phys; solver_cfg = scfg, bc_cfg = bc_cfg)
+    else
+        phys = TenMomentPhysics(
+            Eq; q_over_m = (1.0, -spec.mi_me),
+            c_light = sc.c_code, hyp_decay = 0.2, hyp_e_decay = he_dec, beta_point_impl = 0.5,
+            k0 = (1.0, 5.0),
+        )
+        FluidSolver(grid, phys; solver_cfg = scfg, bc_cfg = bc_cfg)
+    end
+
+    rho_e_fac = sc.m_e
+    init_state!(
+        solver, (x, y, z) -> begin
+            eq = force_free_equilibrium(x, y, spec)
+            uxe = -eq.Jx / eq.n
+            uze = -eq.Jz / eq.n
+            if Eq === MhdHypEq
+                return SVector{9, Float64}(eq.n, 0.0, 0.0, 0.0, eq.Bx, eq.By, eq.Bz, 0.0, eq.pi + eq.pe)
+            elseif Eq === MhdHypPeEq
+                return SVector{10, Float64}(eq.n, 0.0, 0.0, 0.0, eq.Bx, eq.By, eq.Bz, 0.0, eq.pe, eq.pi)
+            elseif Eq === FiveMomentEq{2}
+                return SVector{18, Float64}(
+                    eq.n, 0.0, 0.0, 0.0, eq.pi,
+                    eq.n * rho_e_fac, uxe, 0.0, uze, eq.pe,
+                    eq.Bx, eq.By, eq.Bz, 0.0, 0.0, 0.0, 0.0, 0.0,
+                )
+            else
+                return SVector{28, Float64}(
+                    eq.n, 0.0, 0.0, 0.0, eq.pi, 0.0, 0.0, eq.pi, 0.0, eq.pi,
+                    eq.n * rho_e_fac, uxe, 0.0, uze, eq.pe, 0.0, 0.0, eq.pe, 0.0, eq.pe,
+                    eq.Bx, eq.By, eq.Bz, 0.0, 0.0, 0.0, 0.0, 0.0,
+                )
+            end
+        end,
+    )
+
+    t_arr = Float64[]
+    step_arr = Float64[]
+    dpsi_arr = Float64[]
+    etot_arr = Float64[]
+    psi0_ref = Ref(NaN)
+
+    function _rec!()
+        xr, yr, bx = _extract_2d(solver, iBx(Eq))
+        psi = _gem_reconnected_flux(bx, xr, yr)
+        isnan(psi0_ref[]) && (psi0_ref[] = psi)
+        tots = compute_totals(solver)
+        push!(t_arr, solver.time)
+        push!(step_arr, Float64(solver.step))
+        push!(dpsi_arr, abs(psi - psi0_ref[]))
+        push!(etot_arr, tots.total_energy)
+    end
+
+    _rec!()
+    n_samples = spec.profile === :smoke ? 25.0 : 60.0
+    diag_dt = spec.t_end_wci / n_samples
+    next_t = diag_dt
+    max_steps = spec.profile === :smoke ? 30000 : 200000
+    while solver.time < spec.t_end_wci - 1.0e-12 && solver.step < max_steps
+        dt = min(solver.dt, spec.t_end_wci - solver.time)
+        step!(solver; dt = dt)
+        if solver.time >= next_t - 1.0e-12 || solver.time >= spec.t_end_wci - 1.0e-12
+            _rec!()
+            while next_t <= solver.time + 1.0e-12
+                next_t += diag_dt
+            end
+        end
+    end
+
+    er_arr = zeros(Float64, length(t_arr))
+    for i in 2:length(t_arr)
+        er_arr[i] = (dpsi_arr[i] - dpsi_arr[i - 1]) / max(t_arr[i] - t_arr[i - 1], 1.0e-12)
+    end
+    xr, yr, ni = _extract_2d(solver, Eq <: AbstractSingleFluidMhd ? iRho(Eq) : iFluidRho(Eq, 1))
+    _, _, bx = _extract_2d(solver, iBx(Eq))
+    _, _, by = _extract_2d(solver, iBy(Eq))
+    _, _, bz = _extract_2d(solver, iBz(Eq))
+    fields_out = Dict{String, Array{Float64}}("ni" => ni, "bx" => bx, "by" => by, "bz" => bz)
+    if Eq <: AbstractMomentMaxwellEq
+        _, _, ez = _extract_2d(solver, iEz(Eq))
+        fields_out["ez"] = ez
+    end
+    wall_s = time() - t_wall0
+    params_out = Dict{String, Any}(
+        "nx" => nx, "ny" => ny, "dx_di" => dx, "n_steps" => solver.step,
+        "t_final_wci" => solver.time, "wall_s" => wall_s,
+        "flux" => string(scfg.flux), "limiter" => string(scfg.limiter),
+    )
+    if is_moment
+        params_out["hyp_e_decay"] = he_dec
+        params_out["beta_point_impl"] = 0.5
+    end
+    return BenchmarkResult(;
+        case_id = :forcefree_reconnection_2d,
+        profile = spec.profile,
+        solver = "LingXiaoFluid.jl",
+        model = model,
+        tier = tier,
+        params = params_out,
+        coords = Dict("x" => xr, "y" => yr),
+        fields = fields_out,
+        timeseries = Dict("step" => step_arr, "t" => t_arr, "delta_psi" => dpsi_arr, "E_R" => er_arr, "total_energy" => etot_arr),
+        metrics = Dict("wall_s" => wall_s, "t_final_wci" => solver.time),
+    )
+end
+
 struct _FluidShieldedBC{NV, BF}
     u_base::SVector{NV, Float64}
     ibx::Int
@@ -1372,6 +1516,8 @@ function _run_one_fluid(cfg_item::AbstractDict)
         _run_brio_wu_1d(spec, model, tier)
     elseif spec isa GemReconnectionSpec
         _run_gem_2d(spec, model, tier)
+    elseif spec isa ForceFreeReconnectionSpec
+        _run_forcefree_2d(spec, model, tier)
     elseif spec isa ScaledMagnetosphere2DSpec
         _run_magnetosphere_2d(spec, model, tier)
     elseif spec isa OrszagTang2DSpec

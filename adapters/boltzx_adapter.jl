@@ -90,6 +90,67 @@ function _boltzx_cell_avg_2d(sim::Simulation{2}, mf::AMReX.JlMultiFab)
     return xr, yr, mat
 end
 
+function _boltzx_gll_to_uniform_mat(ξ::AbstractVector)
+    P = length(ξ)
+    L = Matrix{Float64}(undef, P, P)
+    for s in 1:P
+        xu = -1.0 + (2.0 * s - 1.0) / P
+        for a in 1:P
+            xa = Float64(ξ[a])
+            num = 1.0
+            den = 1.0
+            for b in 1:P
+                b == a && continue
+                xb = Float64(ξ[b])
+                num *= xu - xb
+                den *= xa - xb
+            end
+            L[s, a] = num / den
+        end
+    end
+    return L
+end
+
+function _boltzx_subcell_2d(sim::Simulation{2}, mf::AMReX.JlMultiFab)
+    grid = sim.grid
+    P = grid.P
+    L = _boltzx_gll_to_uniform_mat(sim.basis_f64.ξ)
+    geom = AMReX.geometry(grid, 0)
+    dom = AMReX.domain(geom)
+    drx, dry, drz = AMReX.bounds(dom)
+    ilo, jlo, k0 = first(drx), first(dry), first(drz)
+    nx, ny = length(drx), length(dry)
+    plo = AMReX.prob_lo_tuple(geom)
+    dx = AMReX.cell_sizes(geom)
+    dx_s = Float64(dx[1]) / P
+    dy_s = Float64(dx[2]) / P
+    xr = Float64[plo[1] + ilo * Float64(dx[1]) + (k - 0.5) * dx_s for k in 1:(nx * P)]
+    yr = Float64[plo[2] + jlo * Float64(dx[2]) + (k - 0.5) * dy_s for k in 1:(ny * P)]
+    mat = zeros(Float64, nx * P, ny * P)
+    AMReX.each_fab(mf; tiling = false) do _, vbx, arr
+        rx, ry, rz = AMReX.bounds(vbx)
+        k0 in rz || return
+        @inbounds for j in ry, i in rx
+            ix0 = (i - ilo) * P
+            iy0 = (j - jlo) * P
+            for sy in 1:P, sx in 1:P
+                val = 0.0
+                for ay in 1:P
+                    ly = L[sy, ay]
+                    row = 0.0
+                    for ax in 1:P
+                        sp = (ay - 1) * P + ax
+                        row += L[sx, ax] * Float64(arr[i, j, k0, sp])
+                    end
+                    val += ly * row
+                end
+                mat[ix0 + sx, iy0 + sy] = val
+            end
+        end
+    end
+    return xr, yr, mat
+end
+
 function _run_boltzx_wave_1d(spec::Union{CircularAlfvenSpec, WhistlerWaveSpec}, model::String, tier::Symbol)
     t_wall0 = time()
     sc = solver_scales(:hybrid_vlasov; mi_me = spec.mi_me, va_over_c = spec.va_over_c)
@@ -111,7 +172,7 @@ function _run_boltzx_wave_1d(spec::Union{CircularAlfvenSpec, WhistlerWaveSpec}, 
         x_bounds = ((0.0, Lx),),
         Nv = Nv,
         v_bounds = ((-vmax, vmax), (-vmax, vmax), (-vmax, vmax)),
-        P = P, Pv = P,
+        P = P, Pv = Pv,
         FT = Float64,
         max_grid_size = max(4, Nx ÷ 2),
         Bx0 = 1.0, qm = 1.0,
@@ -628,7 +689,7 @@ function _run_boltzx_gem_2d(spec::GemReconnectionSpec, model::String, tier::Symb
         x_bounds = ((-0.5 * spec.Lx_di, 0.5 * spec.Lx_di), (-0.5 * spec.Ly_di, 0.5 * spec.Ly_di)),
         Nv = Nv,
         v_bounds = ((-vmax, vmax), (-vmax, vmax), (-vmax, vmax)),
-        P = P, Pv = P,
+        P = P, Pv = Pv,
         FT = Float64,
         max_grid_size = max(8, max(Nx, Ny)),
         periodic = (true, false),
@@ -738,7 +799,7 @@ function _run_boltzx_gem_2d(spec::GemReconnectionSpec, model::String, tier::Symb
         push!(t_arr, sim.t)
         push!(step_arr, Float64(sim.step))
         push!(dpsi_arr, abs(dp - psi0_ref[]))
-        push!(etot_arr, d.kinetic_energy + d.magnetic_energy + Te_code * d.mass)
+        push!(etot_arr, d.kinetic_energy + d.magnetic_energy + 1.5 * Te_code * d.mass)
     end
 
     _rec!()
@@ -773,6 +834,179 @@ function _run_boltzx_gem_2d(spec::GemReconnectionSpec, model::String, tier::Symb
         params = Dict{String, Any}("nx" => Nx, "ny" => Ny, "dx_di" => Float64(dx_v[1]), "n_steps" => sim.step, "t_final_wci" => sim.t, "wall_s" => wall_s),
         coords = Dict("x" => xr, "y" => yr),
         fields = Dict{String, Array{Float64}}("ni" => ni, "bx" => bx, "by" => by, "bz" => bz),
+        timeseries = Dict("step" => step_arr, "t" => t_arr, "delta_psi" => dpsi_arr, "E_R" => er_arr, "total_energy" => etot_arr),
+        metrics = Dict("wall_s" => wall_s, "t_final_wci" => sim.t),
+    )
+end
+
+function _run_boltzx_forcefree_2d(spec::ForceFreeReconnectionSpec, model::String, tier::Symbol)
+    t_wall0 = time()
+    Nx = spec.profile === :smoke ? 12 : 24
+    Ny = spec.profile === :smoke ? 12 : 12
+    Nv = (5, 5, 5)
+    P = 3
+    Pv = 3
+    vmax = 2.5
+    eq_c = force_free_equilibrium(0.0, 0.0, spec)
+    Te_code = eq_c.Te
+    Ti_code = eq_c.Ti
+
+    bcs = DomainBoundaries2D(
+        x_lo = FaceBC(:periodic), x_hi = FaceBC(:periodic),
+        y_lo = FaceBC(:conducting_wall), y_hi = FaceBC(:conducting_wall),
+    )
+    sim = Simulation(;
+        dim = 2,
+        N_cells = (Nx, Ny),
+        x_bounds = ((-0.5 * spec.Lx_di, 0.5 * spec.Lx_di), (-0.5 * spec.Ly_di, 0.5 * spec.Ly_di)),
+        Nv = Nv,
+        v_bounds = ((-vmax, vmax), (-vmax, vmax), (-vmax, vmax)),
+        P = P, Pv = Pv,
+        FT = Float64,
+        max_grid_size = max(8, max(Nx, Ny)),
+        periodic = (true, false),
+        bcs = bcs,
+        Te = Te_code,
+        electron_model = :isothermal,
+        eta = 0.0, eta_h = 0.0,
+        upwind_fields = true, upwind_mode = :sensor, upwind_floor = 0.1,
+        stepper = :lowstorage_rk2,
+        cfl = 0.4, n_subcycles = 0,
+        use_limiter = false,
+    )
+
+    grid = sim.grid
+    geom = AMReX.geometry(grid, 0)
+    plo = AMReX.prob_lo_tuple(geom)
+    dx_v = AMReX.cell_sizes(geom)
+    ξ = sim.basis_f64.ξ
+    ξv = sim.basis_v.ξ
+    wv = sim.basis_v.w
+
+    AMReX.each_fab(sim.fields.Bx[1]; tiling = false) do mfi, vbx, bx_a
+        by_a = AMReX.array4(sim.fields.By[1], mfi)
+        bz_a = AMReX.array4(sim.fields.Bz[1], mfi)
+        rx, ry, _ = AMReX.bounds(vbx)
+        @inbounds for j in ry, i in rx, ay in 1:P, ax in 1:P
+            x = plo[1] + dx_v[1] * (i + 0.5 * (Float64(ξ[ax]) + 1.0))
+            y = plo[2] + dx_v[2] * (j + 0.5 * (Float64(ξ[ay]) + 1.0))
+            eq = force_free_equilibrium(x, y, spec)
+            sp = (ay - 1) * P + ax
+            bx_a[i, j, 0, sp] = eq.Bx
+            by_a[i, j, 0, sp] = eq.By
+            bz_a[i, j, 0, sp] = eq.Bz
+        end
+    end
+
+    vth2 = 2.0 * Ti_code
+    function quad_1d(d::Int)
+        q = 0.0
+        for iv in 1:Nv[d], a in 1:Pv
+            v = Float64(grid.vmin[d]) + Float64(grid.dv[d]) * ((iv - 1) + 0.5 * (Float64(ξv[a]) + 1.0))
+            q += Float64(wv[a]) * exp(-v^2 / vth2)
+        end
+        return 0.5 * Float64(grid.dv[d]) * q
+    end
+    norm_b = 1.0 / (quad_1d(1) * quad_1d(2) * quad_1d(3))
+
+    for patch in values(sim.phase[1].patches)
+        coords = patch.block_coords
+        @inbounds for b in 1:patch.n_active
+            ivx, ivy, ivz = Int(coords[4, b]), Int(coords[5, b]), Int(coords[6, b])
+            for δ in 1:Pv
+                vz = Float64(grid.vmin[3]) + Float64(grid.dv[3]) * ((ivz - 1) + 0.5 * (Float64(ξv[δ]) + 1.0))
+                ez_b = exp(-vz^2 / vth2)
+                for γ in 1:Pv
+                    vy = Float64(grid.vmin[2]) + Float64(grid.dv[2]) * ((ivy - 1) + 0.5 * (Float64(ξv[γ]) + 1.0))
+                    ey = exp(-vy^2 / vth2)
+                    for β in 1:Pv
+                        vx = Float64(grid.vmin[1]) + Float64(grid.dv[1]) * ((ivx - 1) + 0.5 * (Float64(ξv[β]) + 1.0))
+                        ex = exp(-vx^2 / vth2)
+                        fv = spec.n0 * norm_b * ex * ey * ez_b
+                        for ay in 1:P, ax in 1:P
+                            patch.f[β, γ, δ, (ay - 1) * P + ax, b] = fv
+                        end
+                    end
+                end
+            end
+        end
+    end
+
+    compute_moments!(sim.fields, sim.phase[1], sim.basis_v, grid; n_floor = sim.n_floor)
+    compute_ohm_electric_field!(sim.fields, sim.basis_f64, grid, 0; Te = Te_code, eta = sim.eta, n_floor = sim.n_floor)
+    apply_domain_boundaries_fields!(sim.fields, grid, bcs, 0)
+
+    function _boltzx_ff_psi_max()
+        _, yr, bx_mat = _boltzx_subcell_2d(sim, sim.fields.Bx[1])
+        dy_c = yr[2] - yr[1]
+        j_mid = size(bx_mat, 2) ÷ 2
+        psi_mid = zeros(Float64, size(bx_mat, 1))
+        @inbounds for i in 1:size(bx_mat, 1)
+            s = 0.0
+            for j in 1:j_mid
+                s += bx_mat[i, j] * dy_c
+            end
+            psi_mid[i] = s
+        end
+        return maximum(psi_mid) - minimum(psi_mid)
+    end
+
+    t_arr = Float64[]
+    step_arr = Float64[]
+    dpsi_arr = Float64[]
+    etot_arr = Float64[]
+    psi0_ref = Ref(NaN)
+    n_samples = spec.profile === :smoke ? 25.0 : 60.0
+    diag_t = max(spec.t_end_wci / n_samples, 0.2)
+    next_diag_t = diag_t
+
+    function _rec!()
+        dp = _boltzx_ff_psi_max()
+        isnan(psi0_ref[]) && (psi0_ref[] = dp)
+        d = compute_diagnostics(sim)
+        push!(t_arr, sim.t)
+        push!(step_arr, Float64(sim.step))
+        push!(dpsi_arr, abs(dp - psi0_ref[]))
+        push!(etot_arr, d.kinetic_energy + d.magnetic_energy + 1.5 * Te_code * d.mass)
+    end
+
+    _rec!()
+    while sim.t < spec.t_end_wci - 1.0e-12
+        dt_step = min(compute_vlasov_dt(sim), spec.t_end_wci - sim.t)
+        dt_step > 0.0 || break
+        step!(sim; dt = dt_step)
+        if sim.t >= next_diag_t - 1.0e-12 || sim.t >= spec.t_end_wci - 1.0e-12
+            _rec!()
+            while next_diag_t <= sim.t + 1.0e-12
+                next_diag_t += diag_t
+            end
+        end
+    end
+
+    er_arr = zeros(Float64, length(t_arr))
+    for i in 2:length(t_arr)
+        er_arr[i] = (dpsi_arr[i] - dpsi_arr[i - 1]) / max(t_arr[i] - t_arr[i - 1], 1.0e-12)
+    end
+    compute_moments!(sim.fields, sim.phase[1], sim.basis_v, grid; n_floor = sim.n_floor)
+    xr, yr, ni = _boltzx_subcell_2d(sim, sim.fields.n[1])
+    _, _, bx = _boltzx_subcell_2d(sim, sim.fields.Bx[1])
+    _, _, by = _boltzx_subcell_2d(sim, sim.fields.By[1])
+    _, _, bz = _boltzx_subcell_2d(sim, sim.fields.Bz[1])
+    _, _, ez = _boltzx_subcell_2d(sim, sim.fields.Ez[1])
+    wall_s = time() - t_wall0
+    return BenchmarkResult(;
+        case_id = :forcefree_reconnection_2d,
+        profile = spec.profile,
+        solver = "LingXiaoBoltzX.jl",
+        model = model,
+        tier = tier,
+        params = Dict{String, Any}(
+            "nx" => Nx * P, "ny" => Ny * P, "dx_di" => Float64(dx_v[1]) / P,
+            "n_elem_x" => Nx, "n_elem_y" => Ny, "P" => P,
+            "n_steps" => sim.step, "t_final_wci" => sim.t, "wall_s" => wall_s,
+        ),
+        coords = Dict("x" => xr, "y" => yr),
+        fields = Dict{String, Array{Float64}}("ni" => ni, "bx" => bx, "by" => by, "bz" => bz, "ez" => ez),
         timeseries = Dict("step" => step_arr, "t" => t_arr, "delta_psi" => dpsi_arr, "E_R" => er_arr, "total_energy" => etot_arr),
         metrics = Dict("wall_s" => wall_s, "t_final_wci" => sim.t),
     )
@@ -1004,7 +1238,7 @@ function _run_boltzx_orszag_tang_2d(spec::OrszagTang2DSpec, model::String, tier:
         d = compute_diagnostics(sim)
         push!(t_arr, sim.t)
         push!(step_arr, Float64(sim.step))
-        push!(etot_arr, d.kinetic_energy + d.magnetic_energy + Te_code * d.mass)
+        push!(etot_arr, d.kinetic_energy + d.magnetic_energy + 1.5 * Te_code * d.mass)
     end
     _rec!()
     diag_t = spec.t_end_wci / 25.0
@@ -1338,6 +1572,8 @@ function _run_one_boltzx(cfg_item::AbstractDict)
         _run_boltzx_brio_wu_1d(spec, model, tier)
     elseif spec isa GemReconnectionSpec
         _run_boltzx_gem_2d(spec, model, tier)
+    elseif spec isa ForceFreeReconnectionSpec
+        _run_boltzx_forcefree_2d(spec, model, tier)
     elseif spec isa ScaledMagnetosphere2DSpec
         _run_boltzx_magnetosphere_2d(spec, model, tier)
     elseif spec isa OrszagTang2DSpec
