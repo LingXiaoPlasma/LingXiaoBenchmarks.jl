@@ -127,7 +127,11 @@ function _boltzx_subcell_2d(sim::Simulation{2}, mf::AMReX.JlMultiFab)
     xr = Float64[plo[1] + ilo * Float64(dx[1]) + (k - 0.5) * dx_s for k in 1:(nx * P)]
     yr = Float64[plo[2] + jlo * Float64(dx[2]) + (k - 0.5) * dy_s for k in 1:(ny * P)]
     mat = zeros(Float64, nx * P, ny * P)
-    AMReX.each_fab(mf; tiling = false) do _, vbx, arr
+    mf_h = sim.grid.is_gpu ? AMReX.pinned_multifab(mf; nghost = 0) : mf
+    if sim.grid.is_gpu
+        AMReX.copy_mf_to_host!(mf_h, mf; nghost = 0, sync = true)
+    end
+    AMReX.each_fab(mf_h; tiling = false) do _, vbx, arr
         rx, ry, rz = AMReX.bounds(vbx)
         k0 in rz || return
         @inbounds for j in ry, i in rx
@@ -844,7 +848,7 @@ function _run_boltzx_forcefree_2d(spec::ForceFreeReconnectionSpec, model::String
     Nx = spec.profile === :smoke ? 12 : 24
     Ny = spec.profile === :smoke ? 12 : 12
     Nv = (5, 5, 5)
-    P = 3
+    P = spec.profile === :smoke ? 3 : 4
     Pv = 3
     vmax = 2.5
     eq_c = force_free_equilibrium(0.0, 0.0, spec)
@@ -865,6 +869,7 @@ function _run_boltzx_forcefree_2d(spec::ForceFreeReconnectionSpec, model::String
         FT = Float64,
         max_grid_size = max(8, max(Nx, Ny)),
         periodic = (true, false),
+        periodic_v = true,
         bcs = bcs,
         Te = Te_code,
         electron_model = :isothermal,
@@ -882,10 +887,14 @@ function _run_boltzx_forcefree_2d(spec::ForceFreeReconnectionSpec, model::String
     ξ = sim.basis_f64.ξ
     ξv = sim.basis_v.ξ
     wv = sim.basis_v.w
+    is_gpu = grid.is_gpu
 
-    AMReX.each_fab(sim.fields.Bx[1]; tiling = false) do mfi, vbx, bx_a
-        by_a = AMReX.array4(sim.fields.By[1], mfi)
-        bz_a = AMReX.array4(sim.fields.Bz[1], mfi)
+    bx_h = is_gpu ? AMReX.pinned_multifab(sim.fields.Bx[1]; nghost = 0) : sim.fields.Bx[1]
+    by_h = is_gpu ? AMReX.pinned_multifab(sim.fields.By[1]; nghost = 0) : sim.fields.By[1]
+    bz_h = is_gpu ? AMReX.pinned_multifab(sim.fields.Bz[1]; nghost = 0) : sim.fields.Bz[1]
+    AMReX.each_fab(bx_h; tiling = false) do mfi, vbx, bx_a
+        by_a = AMReX.array4(by_h, mfi)
+        bz_a = AMReX.array4(bz_h, mfi)
         rx, ry, _ = AMReX.bounds(vbx)
         @inbounds for j in ry, i in rx, ay in 1:P, ax in 1:P
             x = plo[1] + dx_v[1] * (i + 0.5 * (Float64(ξ[ax]) + 1.0))
@@ -896,6 +905,11 @@ function _run_boltzx_forcefree_2d(spec::ForceFreeReconnectionSpec, model::String
             by_a[i, j, 0, sp] = eq.By
             bz_a[i, j, 0, sp] = eq.Bz
         end
+    end
+    if is_gpu
+        AMReX.copy_mf_to_device!(sim.fields.Bx[1], bx_h; nghost = 0, sync = true)
+        AMReX.copy_mf_to_device!(sim.fields.By[1], by_h; nghost = 0, sync = true)
+        AMReX.copy_mf_to_device!(sim.fields.Bz[1], bz_h; nghost = 0, sync = true)
     end
 
     vth2 = 2.0 * Ti_code
@@ -910,7 +924,8 @@ function _run_boltzx_forcefree_2d(spec::ForceFreeReconnectionSpec, model::String
     norm_b = 1.0 / (quad_1d(1) * quad_1d(2) * quad_1d(3))
 
     for patch in values(sim.phase[1].patches)
-        coords = patch.block_coords
+        coords = is_gpu ? Array(patch.block_coords) : patch.block_coords
+        fh = is_gpu ? zeros(Float64, Pv, Pv, Pv, P * P, patch.n_active) : patch.f
         @inbounds for b in 1:patch.n_active
             ivx, ivy, ivz = Int(coords[4, b]), Int(coords[5, b]), Int(coords[6, b])
             for δ in 1:Pv
@@ -924,12 +939,13 @@ function _run_boltzx_forcefree_2d(spec::ForceFreeReconnectionSpec, model::String
                         ex = exp(-vx^2 / vth2)
                         fv = spec.n0 * norm_b * ex * ey * ez_b
                         for ay in 1:P, ax in 1:P
-                            patch.f[β, γ, δ, (ay - 1) * P + ax, b] = fv
+                            fh[β, γ, δ, (ay - 1) * P + ax, b] = fv
                         end
                     end
                 end
             end
         end
+        is_gpu && copyto!(patch.f, fh)
     end
 
     compute_moments!(sim.fields, sim.phase[1], sim.basis_v, grid; n_floor = sim.n_floor)
@@ -963,6 +979,7 @@ function _run_boltzx_forcefree_2d(spec::ForceFreeReconnectionSpec, model::String
     function _rec!()
         dp = _boltzx_ff_psi_max()
         isnan(psi0_ref[]) && (psi0_ref[] = dp)
+        is_gpu && AMReX.sync_julia_stream!()
         d = compute_diagnostics(sim)
         push!(t_arr, sim.t)
         push!(step_arr, Float64(sim.step))
@@ -988,6 +1005,7 @@ function _run_boltzx_forcefree_2d(spec::ForceFreeReconnectionSpec, model::String
         er_arr[i] = (dpsi_arr[i] - dpsi_arr[i - 1]) / max(t_arr[i] - t_arr[i - 1], 1.0e-12)
     end
     compute_moments!(sim.fields, sim.phase[1], sim.basis_v, grid; n_floor = sim.n_floor)
+    is_gpu && AMReX.sync_julia_stream!()
     xr, yr, ni = _boltzx_subcell_2d(sim, sim.fields.n[1])
     _, _, bx = _boltzx_subcell_2d(sim, sim.fields.Bx[1])
     _, _, by = _boltzx_subcell_2d(sim, sim.fields.By[1])
@@ -1002,7 +1020,8 @@ function _run_boltzx_forcefree_2d(spec::ForceFreeReconnectionSpec, model::String
         tier = tier,
         params = Dict{String, Any}(
             "nx" => Nx * P, "ny" => Ny * P, "dx_di" => Float64(dx_v[1]) / P,
-            "n_elem_x" => Nx, "n_elem_y" => Ny, "P" => P,
+            "n_elem_x" => Nx, "n_elem_y" => Ny, "P" => P, "Pv" => Pv,
+            "periodic_v" => true, "backend" => (is_gpu ? "gpu" : "cpu"),
             "n_steps" => sim.step, "t_final_wci" => sim.t, "wall_s" => wall_s,
         ),
         coords = Dict("x" => xr, "y" => yr),
@@ -1593,18 +1612,23 @@ end
 
 function main()
     cfg = TOML.parsefile(ARGS[1])
-    !AMReX.amrex_initialized() && AMReX.amrex_init(false)
+    if AMReX.is_gpu_build()
+        @eval using CUDA, KernelAbstractions, Adapt, Krylov
+        !AMReX.amrex_initialized() && Base.invokelatest(AMReX.amrex_init; arena_init_size = 1073741824)
+    else
+        !AMReX.amrex_initialized() && AMReX.amrex_init(false)
+    end
     try
         if haskey(cfg, "runs")
             for item in cfg["runs"]
                 try
-                    _run_one_boltzx(item)
+                    Base.invokelatest(_run_one_boltzx, item)
                 catch ex
                     @error "BoltzX benchmark run failed" case_id = item["case_id"] model = item["model"] exception = (ex, catch_backtrace())
                 end
             end
         else
-            _run_one_boltzx(cfg)
+            Base.invokelatest(_run_one_boltzx, cfg)
         end
     finally
         GC.gc()

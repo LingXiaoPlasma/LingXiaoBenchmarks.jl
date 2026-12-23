@@ -85,8 +85,10 @@ function _boltz_gll_to_uniform_mat(ξ::AbstractVector)
 end
 
 function _boltz_subcell_2d(arr::AbstractArray{<:Real, 4}, ξ::AbstractVector)
-    P, _, nx, ny = size(arr)
-    L = _boltz_gll_to_uniform_mat(ξ)
+    arr_h = arr isa Array ? arr : Array(arr)
+    ξ_h = ξ isa Vector ? ξ : Array(ξ)
+    P, _, nx, ny = size(arr_h)
+    L = _boltz_gll_to_uniform_mat(ξ_h)
     out = Matrix{Float64}(undef, nx * P, ny * P)
     @inbounds for iy in 1:ny, ix in 1:nx
         ix0 = (ix - 1) * P
@@ -97,7 +99,7 @@ function _boltz_subcell_2d(arr::AbstractArray{<:Real, 4}, ξ::AbstractVector)
                 ly = L[sy, ay]
                 row = 0.0
                 for ax in 1:P
-                    row += L[sx, ax] * Float64(arr[ax, ay, ix, iy])
+                    row += L[sx, ax] * Float64(arr_h[ax, ay, ix, iy])
                 end
                 val += ly * row
             end
@@ -861,21 +863,28 @@ function _run_boltz_gem_2d(spec::GemReconnectionSpec, model::String, tier::Symbo
     )
 end
 
-function _run_boltz_forcefree_2d(spec::ForceFreeReconnectionSpec, model::String, tier::Symbol)
+function _run_boltz_forcefree_2d(spec::ForceFreeReconnectionSpec, model::String, tier::Symbol; backend::Symbol = :cpu)
     t_wall0 = time()
     Nx = spec.profile === :smoke ? 12 : 24
     Ny = spec.profile === :smoke ? 12 : 12
     Nv = (5, 5, 5)
-    P = 3
+    P = spec.profile === :smoke ? 3 : 4
     Pv = 3
     vmax = 2.5
     eq_c = force_free_equilibrium(0.0, 0.0, spec)
     Te_code = eq_c.Te
     Ti_code = eq_c.Ti
     eta_h = 0.0
+    use_gpu = backend === :gpu
+    arch = if use_gpu
+        cuda_mod = Base.require(Base.PkgId(Base.UUID("052768ef-5323-5732-b1bb-66c8b64840ba"), "CUDA"))
+        Base.invokelatest(getproperty(cuda_mod, :CUDABackend))
+    else
+        CPU()
+    end
 
     sim = Simulation(
-        CPU();
+        arch;
         dim = 2, P = P, Pv = Pv,
         Nx = Nx, Ny = Ny, Nv = Nv,
         x_bounds = (-0.5 * spec.Lx_di, 0.5 * spec.Lx_di),
@@ -883,25 +892,33 @@ function _run_boltz_forcefree_2d(spec::ForceFreeReconnectionSpec, model::String,
         v_bounds = ((-vmax, vmax), (-vmax, vmax), (-vmax, vmax)),
         FT = Float64, FTF = Float64,
         stepper = :lowstorage_rk2, cfl = 0.4,
-        periodic_x = true, periodic_y = false,
+        periodic_x = true, periodic_y = false, periodic_v = true,
         Te = Te_code,
     )
 
     (; grid, basis, pool, mgr, fields) = sim
     (; dx, dy) = grid
-    ξ = basis.ξ
-    w = basis.w
+    ξ = Array(basis.ξ)
+    w = Array(basis.w)
     bv = _boltz_v_basis(sim, Float64)
     ξv = bv.ξ
     wv = bv.w
 
+    bx_h = use_gpu ? zeros(Float64, P, P, Nx, Ny) : fields.Bx
+    by_h = use_gpu ? zeros(Float64, P, P, Nx, Ny) : fields.By
+    bz_h = use_gpu ? zeros(Float64, P, P, Nx, Ny) : fields.Bz
     for iy in 1:Ny, ix in 1:Nx, ay in 1:P, ax in 1:P
         x = Float64(grid.xmin) + Float64(dx) * ((ix - 1) + 0.5 * (Float64(ξ[ax]) + 1.0))
         y = Float64(grid.ymin) + Float64(dy) * ((iy - 1) + 0.5 * (Float64(ξ[ay]) + 1.0))
         eq = force_free_equilibrium(x, y, spec)
-        fields.Bx[ax, ay, ix, iy] = eq.Bx
-        fields.By[ax, ay, ix, iy] = eq.By
-        fields.Bz[ax, ay, ix, iy] = eq.Bz
+        bx_h[ax, ay, ix, iy] = eq.Bx
+        by_h[ax, ay, ix, iy] = eq.By
+        bz_h[ax, ay, ix, iy] = eq.Bz
+    end
+    if use_gpu
+        copyto!(fields.Bx, bx_h)
+        copyto!(fields.By, by_h)
+        copyto!(fields.Bz, bz_h)
     end
 
     vth2 = 2.0 * Ti_code
@@ -916,6 +933,7 @@ function _run_boltz_forcefree_2d(spec::ForceFreeReconnectionSpec, model::String,
     norm_b = 1.0 / (quad_1d(1) * quad_1d(2) * quad_1d(3))
 
     coords = Array(pool.block_coords)
+    f_h = use_gpu ? zeros(Float64, Pv, Pv, Pv, P, P, mgr.n_active) : pool.f
     @inbounds for b in 1:mgr.n_active
         ivx, ivy, ivz = Int(coords[3, b]), Int(coords[4, b]), Int(coords[5, b])
         for δ in 1:Pv
@@ -929,12 +947,13 @@ function _run_boltz_forcefree_2d(spec::ForceFreeReconnectionSpec, model::String,
                     ex = exp(-vx^2 / vth2)
                     fv = spec.n0 * norm_b * ex * ey * ez_b
                     for ay in 1:P, ax in 1:P
-                        pool.f[β, γ, δ, ax, ay, b] = fv
+                        f_h[β, γ, δ, ax, ay, b] = fv
                     end
                 end
             end
         end
     end
+    use_gpu && copyto!(pool.f, f_h)
 
     bc = DomainBoundaries2D(
         x_min = PeriodicBoundary(),
@@ -1023,7 +1042,8 @@ function _run_boltz_forcefree_2d(spec::ForceFreeReconnectionSpec, model::String,
         tier = tier,
         params = Dict{String, Any}(
             "nx" => Nx * P, "ny" => Ny * P, "dx_di" => dx_sub,
-            "n_elem_x" => Nx, "n_elem_y" => Ny, "P" => P,
+            "n_elem_x" => Nx, "n_elem_y" => Ny, "P" => P, "Pv" => Pv,
+            "periodic_v" => true, "backend" => String(backend),
             "n_steps" => sim.step, "t_final_wci" => sim.t, "wall_s" => wall_s,
         ),
         coords = Dict("x" => xr, "y" => yr),
@@ -1752,7 +1772,13 @@ function _run_one_boltz(cfg_item::AbstractDict)
     elseif spec isa GemReconnectionSpec
         _run_boltz_gem_2d(spec, model, tier)
     elseif spec isa ForceFreeReconnectionSpec
-        _run_boltz_forcefree_2d(spec, model, tier)
+        be = Symbol(get(cfg_item, "backend", "cpu"))
+        if be === :gpu
+            Base.require(Base.PkgId(Base.UUID("052768ef-5323-5732-b1bb-66c8b64840ba"), "CUDA"))
+            Base.invokelatest(_run_boltz_forcefree_2d, spec, model, tier; backend = be)
+        else
+            _run_boltz_forcefree_2d(spec, model, tier; backend = be)
+        end
     elseif spec isa ScaledMagnetosphere2DSpec
         _run_boltz_magnetosphere_2d(spec, model, tier)
     elseif spec isa OrszagTang2DSpec
