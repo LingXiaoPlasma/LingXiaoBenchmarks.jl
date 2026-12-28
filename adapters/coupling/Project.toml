@@ -1,0 +1,29 @@
+# Environment for ../coupling_adapter.jl. LingXiaoCoupling.jl only has the component
+# solvers as weak dependencies, so its own project cannot load them. Instantiate once:
+#   julia --project=adapters/coupling -e 'using Pkg; Pkg.instantiate()'
+# LingXiaoIO is not used by the adapter; it is listed so [sources] can pin the sibling checkout.
+[deps]
+AMReX = "a8c90f12-3b4e-4d5a-9c1e-7f8a2b3c4d5e"
+Krylov = "ba0b0d4f-ebba-5204-a429-3ac8c609bfb7"
+LingXiaoBase = "3b7e07d8-8b1b-46b8-9a97-da9cf6c28375"
+LingXiaoBoltzX = "b7e4c190-8d3a-4f12-9a5c-3e6b2d8f1a40"
+LingXiaoCoupling = "7f1a4b5c-2d3e-4f8a-9b4c-5d6e7f8a9b0c"
+LingXiaoFluid = "c4d7e812-6a9b-4f10-8e3d-2a5b7c9d1e04"
+LingXiaoHermite = "c8d5a210-9e4b-4c23-8b6d-4f7e3a9c2b51"
+LingXiaoIO = "fc646fdc-dc5a-4f1f-b6ce-ba8261dcbc48"
+LingXiaoPIC = "f2e81a34-5c6b-4e8d-9a2f-1b3c5d7e9f01"
+MagnetostaticsCore = "6a17e691-1c35-4b62-bb00-38518b517c03"
+StaticArrays = "90137ffa-7385-5640-81b9-e52037218182"
+TOML = "fa267f1f-6049-4f14-aa54-33bafae1ed76"
+
+[sources]
+LingXiaoBase = {path = "../../../LingXiaoBase.jl"}
+LingXiaoBoltzX = {path = "../../../LingXiaoBoltzX.jl"}
+LingXiaoCoupling = {path = "../../../LingXiaoCoupling.jl"}
+LingXiaoFluid = {path = "../../../LingXiaoFluid.jl"}
+LingXiaoHermite = {path = "../../../LingXiaoHermite.jl"}
+LingXiaoIO = {path = "../../../LingXiaoIO.jl"}
+LingXiaoPIC = {path = "../../../LingXiaoPIC.jl"}
+
+[compat]
+julia = "1.13"

@@ -4,13 +4,8 @@
 #           mhd_boltzx, mhd_hermite
 # ==============================================================================
 
-const _WS_ROOT_COUP = normpath(joinpath(@__DIR__, "..", ".."))
-for _pkg_dir in ("LingXiaoBoltzX.jl", "LingXiaoHermite.jl")
-    _p = joinpath(_WS_ROOT_COUP, _pkg_dir)
-    _p in LOAD_PATH || push!(LOAD_PATH, _p)
-end
-
 using AMReX
+using Krylov: Krylov # activates LingXiaoPICKrylovExt (implicit PIC)
 using LingXiaoBase
 using LingXiaoBoltzX
 using LingXiaoCoupling

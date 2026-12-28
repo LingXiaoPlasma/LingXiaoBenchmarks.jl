@@ -4,6 +4,19 @@ using LingXiaoTest
 using LingXiaoBenchmarks
 using TOML
 
+# Root package names of the top-level `using`/`import` statements in `file`.
+function toplevel_imports(file)
+    pkgs = Set{String}()
+    for ex in Meta.parseall(read(file, String)).args
+        Meta.isexpr(ex, (:using, :import)) || continue
+        for arg in ex.args
+            path = Meta.isexpr(arg, (:(:), :as)) ? arg.args[1] : arg
+            push!(pkgs, String(path.args[1]))
+        end
+    end
+    return pkgs
+end
+
 @testset "LingXiaoBenchmarks.jl" begin
     @testset "Registry & Parity Pairs Integrity" begin
         @test !isempty(BENCHMARK_REGISTRY)
@@ -26,6 +39,14 @@ using TOML
             @test haskey(LingXiaoBenchmarks.SOLVER_DIRS, ka[1])
             @test haskey(LingXiaoBenchmarks.SOLVER_DIRS, kb[1])
         end
+    end
+
+    @testset "Adapter imports resolve in their project: $solver" for (solver, file) in LingXiaoBenchmarks.ADAPTER_FILES
+        project = TOML.parsefile(joinpath(LingXiaoBenchmarks._adapter_project(solver), "Project.toml"))
+        available = union(keys(project["deps"]), (get(project, "name", ""),), readdir(Sys.STDLIB))
+        imports = toplevel_imports(joinpath(LingXiaoBenchmarks.ADAPTERS_DIR, file))
+        @test !isempty(imports)
+        @test isempty(setdiff(imports, available))
     end
 
     @testset "Evaluate Suite, Report Generation & Legacy Import" begin

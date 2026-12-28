@@ -21,6 +21,14 @@ end
 const WORKSPACE_ROOT = normpath(joinpath(@__DIR__, "..", ".."))
 const ADAPTERS_DIR = normpath(joinpath(@__DIR__, "..", "adapters"))
 
+# An adapter needing packages outside its solver's own `[deps]` ships a dedicated
+# environment in `adapters/<solver_short>/`; all others run in the solver repo's project.
+function _adapter_project(solver_short::Symbol)::String
+    dedicated = joinpath(ADAPTERS_DIR, String(solver_short))
+    isfile(joinpath(dedicated, "Project.toml")) && return dedicated
+    return joinpath(WORKSPACE_ROOT, SOLVER_DIRS[solver_short])
+end
+
 function _filter_entries(;
         cases::Union{Symbol, AbstractVector{Symbol}} = :all,
         solvers::Union{Symbol, AbstractVector{Symbol}} = :all,
@@ -62,7 +70,7 @@ function _run_single_entry(
         TOML.print(io, cfg)
     end
 
-    project_dir = joinpath(WORKSPACE_ROOT, entry.solver)
+    project_dir = _adapter_project(entry.solver_short)
     adapter_path = joinpath(ADAPTERS_DIR, entry.adapter)
     cmd = addenv(
         `$(Base.julia_cmd()) --threads=$(Int(threads)) --project=$project_dir $adapter_path $cfg_path`,
@@ -162,7 +170,6 @@ function _run_solver_batch(
         backend::Symbol = :cpu,
         threads::Integer = 4,
     )::Vector{RunRecord}
-    solver_dir = SOLVER_DIRS[solver_short]
     adapter_file = ADAPTER_FILES[solver_short]
     batch_dir = joinpath(out_root, "_logs")
     mkpath(batch_dir)
@@ -198,7 +205,7 @@ function _run_solver_batch(
         TOML.print(io, Dict{String, Any}("runs" => runs_cfg))
     end
 
-    project_dir = joinpath(WORKSPACE_ROOT, solver_dir)
+    project_dir = _adapter_project(solver_short)
     adapter_path = joinpath(ADAPTERS_DIR, adapter_file)
     cmd = addenv(
         `$(Base.julia_cmd()) --threads=$(Int(threads)) --project=$project_dir $adapter_path $cfg_path`,
@@ -244,8 +251,9 @@ end
     run_benchmark_suite(; cases=:all, solvers=:all, models=:all, profile=:smoke, backend=:cpu,
                           threads=4, out_root=..., fail_fast=false, batch_by_solver=true)
 
-Execute selected cross-model benchmark adapters in isolated `julia --project=<solver>`
-subprocesses, evaluate contracts and parity pairs, and return `(; records, parity_checks, out_root)`.
+Execute selected cross-model benchmark adapters in isolated `julia` subprocesses
+(project: `adapters/<solver_short>/` if present, else the solver repo; each must be
+instantiated beforehand), evaluate contracts and parity pairs, and return `(; records, parity_checks, out_root)`.
 """
 function run_benchmark_suite(;
         cases::Union{Symbol, AbstractVector{Symbol}} = :all,
