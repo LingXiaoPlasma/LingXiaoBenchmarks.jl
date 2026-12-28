@@ -4,12 +4,9 @@
 # ==============================================================================
 
 using AMReX
+using Krylov: Krylov # activates LingXiaoPICKrylovExt (implicit solver)
 using LingXiaoBase
 using LingXiaoPIC
-try
-    @eval using Krylov
-catch
-end
 using Random
 using TOML
 

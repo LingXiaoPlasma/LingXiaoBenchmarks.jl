@@ -56,7 +56,7 @@ function main()
               --solvers=fluid,lbm,...     Comma-separated solvers (default: all)
               --models=m1,m2              Comma-separated model names (default: all)
               --threads=N                 Julia threads per solver subprocess (default: 4)
-              --backend=cpu|cuda          Execution backend hint (default: cpu)
+              --backend=cpu|gpu           Execution backend hint (default: cpu)
               --out-dir=PATH              Output directory (default: results/<profile>)
               --compare-only              Re-evaluate existing outputs without running solvers
               --plot                      Generate CairoMakie plots (if CairoMakie is installed)
