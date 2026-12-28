@@ -266,6 +266,7 @@ function run_benchmark_suite(;
         fail_fast::Bool = false,
         batch_by_solver::Bool = true,
     )
+    backend in (:cpu, :gpu) || throw(ArgumentError("backend must be :cpu or :gpu, got :$backend"))
     mkpath(out_root)
     entries = _filter_entries(; cases = cases, solvers = solvers, models = models)
     records = RunRecord[]

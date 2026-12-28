@@ -49,6 +49,12 @@ end
         @test isempty(setdiff(imports, available))
     end
 
+    @testset "Unknown backend is rejected" begin
+        mktempdir() do tmp
+            @test_throws ArgumentError run_benchmark_suite(; cases = Symbol[], backend = :cuda, out_root = tmp)
+        end
+    end
+
     @testset "Evaluate Suite, Report Generation & Legacy Import" begin
         mktempdir() do tmp
             # Write two synthetic runs for alfven_mhd_1d (Fluid Ideal + LBM Vectorial MHD)
